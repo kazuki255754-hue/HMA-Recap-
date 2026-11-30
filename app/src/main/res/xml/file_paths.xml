@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="exports" path="exports/" />
+    <cache-path name="split_parts" path="split_parts/" />
+    <cache-path name="subtitles" path="subtitles/" />
+    <files-path name="saved_recaps" path="recaps/" />
+    <files-path name="internal_movies" path="HMA Movie Recap/" />
+    <external-files-path name="external_movies" path="Movies/" />
+</paths>

@@ -1,0 +1,6 @@
+{
+  "name": "HMA Recap",
+  "description": "AI Movie Summarizer & Video Studio for Burmese movie recaps with aspect ratio framing, 0%-centered blur shield, Gemini AI narration, voiceover, and MP4 export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

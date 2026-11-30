@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">HMA Recap</string>
+    <string name="app_subtitle">AI Movie Summarizer &amp; Video Studio</string>
+    <string name="cd_app_logo">HMA Movie Recap Emblem</string>
+    <string name="cd_language_toggle">Switch Language</string>
+    <string name="cd_select_video">Select Movie Video</string>
+    <string name="cd_play_pause">Play or Pause Video</string>
+    <string name="cd_close_modal">Close</string>
+    <string name="cd_delete_part">Remove Scene Part</string>
+    <string name="cd_listen_voice">Preview Voiceover</string>
+</resources>

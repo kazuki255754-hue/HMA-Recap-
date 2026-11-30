@@ -1,0 +1,2226 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import android.net.Uri
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import com.example.BuildConfig
+import com.example.data.ai.RecapAiRepository
+import com.example.data.local.AppDatabase
+import com.example.data.local.ExportHistoryEntity
+import com.example.data.local.ExportHistoryRepository
+import com.example.data.local.MovieSegmentEntity
+import com.example.data.local.MovieSegmentRepository
+import com.example.data.local.SegmentDashboardSummary
+import com.example.data.local.SegmentProcessingStatus
+import com.example.data.local.UserPreferencesRepository
+import com.example.media.Media3TransformerPipeline
+import com.example.media.SegmentAudioPrepService
+import com.example.media.VideoStudioEngine
+import com.example.media.VoiceoverManager
+import com.example.model.AiUiState
+import com.example.model.AppLanguage
+import com.example.model.AppTab
+import com.example.model.AppUpdateUiState
+import com.example.model.AspectPreset
+import com.example.model.AudioMixSettings
+import com.example.model.AudioTranslateUiState
+import com.example.model.BlurMaskConfig
+import com.example.model.BlurMaskStyle
+import com.example.model.DubbingUiState
+import com.example.model.RenderUiState
+import com.example.model.RenderedMp4Part
+import com.example.model.ScenePart
+import com.example.model.ScreenFitMode
+import com.example.model.SourceAudioLanguage
+import com.example.model.StudioVoiceCatalog
+import com.example.model.TimeRangeMs
+import com.example.model.VoiceGender
+import com.example.model.VoicePersona
+import com.example.model.formatDurationMmSs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private const val TAG = "StudioViewModel"
+private const val DEFAULT_SCENE_CHUNK_SEC = 20
+
+data class StudioUiState(
+    val activeTab: AppTab = AppTab.STUDIO,
+    val studioStep: Int = 1,
+    val language: AppLanguage = AppLanguage.EN,
+    val selectedVideoUri: Uri? = null,
+    val videoName: String = "Untitled_Movie_Recap.mp4",
+    val videoDurationSec: Long = 20L,
+    val videoWidth: Int = 1080,
+    val videoHeight: Int = 1920,
+    val currentPlaybackMs: Long = 0L,
+    val totalPlaybackMs: Long = 0L,
+    val isPlaying: Boolean = false,
+    val aspectPreset: AspectPreset = AspectPreset.RATIO_9_16,
+    val screenFitMode: ScreenFitMode = ScreenFitMode.FIT,
+    val blurConfig: BlurMaskConfig = BlurMaskConfig(),
+    val selectedVoice: VoicePersona = StudioVoiceCatalog.first(),
+    val voiceRate: Float = 1.05f,
+    val audioMixSettings: AudioMixSettings = AudioMixSettings(),
+    val isAudioPreviewLoading: Boolean = false,
+    val scenes: List<ScenePart> = listOf(
+        ScenePart(
+            id = 1,
+            startSec = 0L,
+            endSec = 20L
+        )
+    ),
+    val aiState: AiUiState = AiUiState.Idle,
+    val activeSplitPreviewPartId: Int? = null,
+    val splitPreviewPositionMs: Long = 0L,
+    val splitPreviewDurationMs: Long = 0L,
+    val sourceAudioLanguage: SourceAudioLanguage = SourceAudioLanguage.AUTO,
+    val parallelWorkers: Int = 3,
+    val copyPromptSynced: Boolean = false,
+    val pasteTranslationSynced: Boolean = false,
+    val retranscribingPartId: Int? = null,
+    val audioTranslateState: AudioTranslateUiState = AudioTranslateUiState.Idle,
+    val dubbingState: DubbingUiState = DubbingUiState.Idle,
+    val dubbedParts: List<RenderedMp4Part> = emptyList(),
+    val perPartRenderPercent: Map<Int, Int> = emptyMap(),
+    val activeDubbedPreviewIndex: Int = 0,
+    val dubbedPreviewPositionMs: Long = 0L,
+    val dubbedPreviewDurationMs: Long = 0L,
+    val renderState: RenderUiState = RenderUiState.Idle,
+    val renderedPositionMs: Long = 0L,
+    val renderedDurationMs: Long = 0L,
+    val isRenderedMuted: Boolean = false,
+    val activeStep5PreviewPartNum: Int? = null,
+    val showRenderCompletedModal: Boolean = false,
+    val lastSavedMoviesUri: String = "",
+    val githubRepoSlug: String = "",
+    val updateState: AppUpdateUiState = AppUpdateUiState.Idle
+)
+
+@androidx.annotation.OptIn(UnstableApi::class)
+class StudioViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    private val prefsRepo = UserPreferencesRepository(appContext)
+    private val db = AppDatabase.getInstance(appContext)
+    private val historyRepo = ExportHistoryRepository(db.exportHistoryDao())
+    private val segmentRepo = MovieSegmentRepository(db.movieSegmentDao())
+    private val aiRepo = RecapAiRepository(appContext)
+    private val voiceoverManager = VoiceoverManager(appContext)
+
+    val previewPlayer: ExoPlayer = ExoPlayer.Builder(appContext).build()
+    val splitPreviewPlayer: ExoPlayer = ExoPlayer.Builder(appContext).build()
+    val dubbedPreviewPlayer: ExoPlayer = ExoPlayer.Builder(appContext).build()
+    val renderedPlayer: ExoPlayer = ExoPlayer.Builder(appContext).build()
+
+    private var activeRenderJob: Job? = null
+    private var audioPreviewJob: Job? = null
+
+    private val _currentProjectKey = MutableStateFlow<String?>(null)
+    private val _uiState = MutableStateFlow(StudioUiState())
+    val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
+
+    val exportHistory: StateFlow<List<ExportHistoryEntity>> = historyRepo.allExports
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val segmentDashboardRows: StateFlow<List<MovieSegmentEntity>> = _currentProjectKey
+        .flatMapLatest { key ->
+            if (key.isNullOrBlank()) flowOf(emptyList()) else segmentRepo.observeSegments(key)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val segmentDashboardSummary: StateFlow<SegmentDashboardSummary> = _currentProjectKey
+        .flatMapLatest { key ->
+            if (key.isNullOrBlank()) flowOf(SegmentDashboardSummary()) else segmentRepo.observeDashboardSummary(key)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), SegmentDashboardSummary())
+
+    private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
+
+    init {
+        viewModelScope.launch {
+            prefsRepo.languageFlow.collect { lang ->
+                _uiState.update { it.copy(language = lang) }
+            }
+        }
+        viewModelScope.launch {
+            prefsRepo.githubRepoFlow.collect { slug ->
+                _uiState.update { current ->
+                    if (current.githubRepoSlug.isBlank() && slug.isNotBlank()) {
+                        current.copy(githubRepoSlug = slug)
+                    } else {
+                        current
+                    }
+                }
+            }
+        }
+
+        previewPlayer.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                _uiState.update { it.copy(isPlaying = isPlaying) }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    val dur = previewPlayer.duration.coerceAtLeast(0L)
+                    _uiState.update { it.copy(totalPlaybackMs = dur) }
+                } else if (playbackState == Player.STATE_ENDED) {
+                    previewPlayer.pause()
+                    previewPlayer.seekTo(0L)
+                    _uiState.update { it.copy(isPlaying = false, currentPlaybackMs = 0L) }
+                }
+            }
+        })
+
+        splitPreviewPlayer.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    val dur = splitPreviewPlayer.duration.coerceAtLeast(0L)
+                    _uiState.update { it.copy(splitPreviewDurationMs = dur) }
+                } else if (playbackState == Player.STATE_ENDED) {
+                    splitPreviewPlayer.pause()
+                    splitPreviewPlayer.seekTo(0L)
+                    _uiState.update { it.copy(splitPreviewPositionMs = 0L) }
+                }
+            }
+        })
+
+        dubbedPreviewPlayer.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    val dur = dubbedPreviewPlayer.duration.coerceAtLeast(0L)
+                    _uiState.update { it.copy(dubbedPreviewDurationMs = dur) }
+                } else if (playbackState == Player.STATE_ENDED) {
+                    dubbedPreviewPlayer.pause()
+                    dubbedPreviewPlayer.seekTo(0L)
+                    _uiState.update { it.copy(dubbedPreviewPositionMs = 0L) }
+                }
+            }
+        })
+
+        renderedPlayer.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    val dur = renderedPlayer.duration.coerceAtLeast(0L)
+                    _uiState.update { it.copy(renderedDurationMs = dur) }
+                } else if (playbackState == Player.STATE_ENDED) {
+                    renderedPlayer.pause()
+                    renderedPlayer.seekTo(0L)
+                    _uiState.update { it.copy(renderedPositionMs = 0L) }
+                }
+            }
+        })
+
+        viewModelScope.launch {
+            while (isActive) {
+                if (previewPlayer.isPlaying) {
+                    _uiState.update {
+                        it.copy(
+                            currentPlaybackMs = previewPlayer.currentPosition.coerceAtLeast(0L),
+                            totalPlaybackMs = previewPlayer.duration.coerceAtLeast(it.totalPlaybackMs)
+                        )
+                    }
+                }
+                if (splitPreviewPlayer.isPlaying) {
+                    _uiState.update {
+                        it.copy(
+                            splitPreviewPositionMs = splitPreviewPlayer.currentPosition.coerceAtLeast(0L),
+                            splitPreviewDurationMs = splitPreviewPlayer.duration.coerceAtLeast(it.splitPreviewDurationMs)
+                        )
+                    }
+                }
+                if (dubbedPreviewPlayer.isPlaying) {
+                    _uiState.update {
+                        it.copy(
+                            dubbedPreviewPositionMs = dubbedPreviewPlayer.currentPosition.coerceAtLeast(0L),
+                            dubbedPreviewDurationMs = dubbedPreviewPlayer.duration.coerceAtLeast(it.dubbedPreviewDurationMs)
+                        )
+                    }
+                }
+                if (renderedPlayer.isPlaying) {
+                    _uiState.update {
+                        it.copy(
+                            renderedPositionMs = renderedPlayer.currentPosition.coerceAtLeast(0L),
+                            renderedDurationMs = renderedPlayer.duration.coerceAtLeast(it.renderedDurationMs)
+                        )
+                    }
+                }
+                delay(200L)
+            }
+        }
+    }
+
+    fun switchTab(tab: AppTab) {
+        _uiState.update { it.copy(activeTab = tab) }
+    }
+
+    fun setStudioStep(step: Int) {
+        val clamped = step.coerceIn(1, 5)
+        if (clamped != 1 && previewPlayer.isPlaying) {
+            previewPlayer.pause()
+        }
+        if (clamped != 2 && splitPreviewPlayer.isPlaying) {
+            splitPreviewPlayer.pause()
+        }
+        if (clamped != 4 && dubbedPreviewPlayer.isPlaying) {
+            dubbedPreviewPlayer.pause()
+        }
+        if (clamped != 5 && renderedPlayer.isPlaying) {
+            renderedPlayer.pause()
+        }
+        voiceoverManager.stop()
+        _uiState.update { it.copy(studioStep = clamped) }
+    }
+
+    fun handleBackNavigation(): Boolean {
+        val state = _uiState.value
+        return when {
+            state.activeTab != AppTab.STUDIO -> {
+                _uiState.update { it.copy(activeTab = AppTab.STUDIO) }
+                true
+            }
+            state.studioStep > 1 -> {
+                setStudioStep(state.studioStep - 1)
+                true
+            }
+            else -> false
+        }
+    }
+
+    fun toggleLanguage() {
+        val next = if (_uiState.value.language == AppLanguage.EN) AppLanguage.MY else AppLanguage.EN
+        _uiState.update { it.copy(language = next) }
+        viewModelScope.launch {
+            prefsRepo.setLanguage(next)
+        }
+    }
+
+    fun onVideoSelected(uri: Uri) {
+        activeRenderJob?.cancel()
+        activeRenderJob = null
+        audioPreviewJob?.cancel()
+        audioPreviewJob = null
+        voiceoverManager.stop()
+
+        viewModelScope.launch {
+            val meta = VideoStudioEngine.inspectVideoMetadata(appContext, uri)
+
+            previewPlayer.setMediaItem(MediaItem.fromUri(uri))
+            previewPlayer.prepare()
+            splitPreviewPlayer.stop()
+            splitPreviewPlayer.clearMediaItems()
+            dubbedPreviewPlayer.stop()
+            dubbedPreviewPlayer.clearMediaItems()
+            renderedPlayer.stop()
+            renderedPlayer.clearMediaItems()
+
+            val initialScenes = buildScenesForDuration(meta.durationSeconds, DEFAULT_SCENE_CHUNK_SEC)
+            val projectKey = uri.toString()
+            _currentProjectKey.value = projectKey
+            segmentRepo.syncProjectSegments(
+                projectKey = projectKey,
+                movieTitle = meta.displayName,
+                scenes = initialScenes,
+                resetExistingStatus = true
+            )
+
+            _uiState.update {
+                it.copy(
+                    selectedVideoUri = uri,
+                    videoName = meta.displayName,
+                    videoDurationSec = meta.durationSeconds,
+                    videoWidth = meta.width,
+                    videoHeight = meta.height,
+                    totalPlaybackMs = meta.durationSeconds * 1000L,
+                    currentPlaybackMs = 0L,
+                    scenes = initialScenes,
+                    aiState = AiUiState.Idle,
+                    activeSplitPreviewPartId = null,
+                    splitPreviewPositionMs = 0L,
+                    splitPreviewDurationMs = 0L,
+                    copyPromptSynced = false,
+                    pasteTranslationSynced = false,
+                    retranscribingPartId = null,
+                    audioTranslateState = AudioTranslateUiState.Idle,
+                    dubbingState = DubbingUiState.Idle,
+                    dubbedParts = emptyList(),
+                    perPartRenderPercent = emptyMap(),
+                    activeDubbedPreviewIndex = 0,
+                    dubbedPreviewPositionMs = 0L,
+                    dubbedPreviewDurationMs = 0L,
+                    renderState = RenderUiState.Idle,
+                    renderedPositionMs = 0L,
+                    renderedDurationMs = 0L,
+                    isRenderedMuted = false,
+                    activeStep5PreviewPartNum = null,
+                    showRenderCompletedModal = false,
+                    lastSavedMoviesUri = ""
+                )
+            }
+            renderedPlayer.volume = 1f
+            emitToast("Video loaded: ${meta.displayName}")
+        }
+    }
+
+    fun clearSelectedVideo() {
+        activeRenderJob?.cancel()
+        activeRenderJob = null
+        audioPreviewJob?.cancel()
+        audioPreviewJob = null
+        voiceoverManager.stop()
+        previewPlayer.stop()
+        previewPlayer.clearMediaItems()
+        splitPreviewPlayer.stop()
+        splitPreviewPlayer.clearMediaItems()
+        dubbedPreviewPlayer.stop()
+        dubbedPreviewPlayer.clearMediaItems()
+        renderedPlayer.stop()
+        renderedPlayer.clearMediaItems()
+        renderedPlayer.volume = 1f
+        _currentProjectKey.value = null
+        _uiState.update {
+            it.copy(
+                studioStep = 1,
+                selectedVideoUri = null,
+                videoName = "Untitled_Movie_Recap.mp4",
+                videoDurationSec = 20L,
+                currentPlaybackMs = 0L,
+                totalPlaybackMs = 0L,
+                isPlaying = false,
+                scenes = listOf(ScenePart(id = 1, startSec = 0L, endSec = 20L)),
+                aiState = AiUiState.Idle,
+                activeSplitPreviewPartId = null,
+                copyPromptSynced = false,
+                pasteTranslationSynced = false,
+                audioTranslateState = AudioTranslateUiState.Idle,
+                dubbingState = DubbingUiState.Idle,
+                dubbedParts = emptyList(),
+                perPartRenderPercent = emptyMap(),
+                renderState = RenderUiState.Idle,
+                isRenderedMuted = false,
+                activeStep5PreviewPartNum = null,
+                showRenderCompletedModal = false,
+                lastSavedMoviesUri = ""
+            )
+        }
+        emitToast("Removed current video")
+    }
+
+    private fun buildScenesForDuration(durationSec: Long, chunkSec: Int): List<ScenePart> {
+        val safeDur = durationSec.coerceAtLeast(10L)
+        val safeChunk = chunkSec.coerceAtLeast(5).toLong()
+        val count = ((safeDur + safeChunk - 1) / safeChunk).toInt().coerceIn(1, 720)
+        return (0 until count).map { i ->
+            val start = i * safeChunk
+            val end = ((i + 1) * safeChunk).coerceAtMost(safeDur)
+            ScenePart(
+                id = i + 1,
+                startSec = start,
+                endSec = end.coerceAtLeast(start + 1L)
+            )
+        }
+    }
+
+    fun togglePlayPause() {
+        if (_uiState.value.selectedVideoUri == null) {
+            emitToast("Please select a movie video first")
+            return
+        }
+        if (previewPlayer.isPlaying) {
+            previewPlayer.pause()
+        } else {
+            previewPlayer.play()
+        }
+    }
+
+    fun seekPreviewRelative(deltaMs: Long) {
+        if (_uiState.value.selectedVideoUri == null) return
+        val dur = previewPlayer.duration.coerceAtLeast(_uiState.value.totalPlaybackMs)
+        val current = previewPlayer.currentPosition.coerceAtLeast(0L)
+        val target = (current + deltaMs).coerceIn(0L, dur.coerceAtLeast(0L))
+        previewPlayer.seekTo(target)
+        _uiState.update { it.copy(currentPlaybackMs = target) }
+    }
+
+    fun scrubToFraction(fraction: Float) {
+        val dur = previewPlayer.duration.coerceAtLeast(_uiState.value.totalPlaybackMs)
+        if (dur > 0L) {
+            val targetMs = (fraction.coerceIn(0f, 1f) * dur).toLong()
+            previewPlayer.seekTo(targetMs)
+            _uiState.update { it.copy(currentPlaybackMs = targetMs) }
+        }
+    }
+
+    fun setAspectPreset(preset: AspectPreset) {
+        _uiState.update {
+            it.copy(
+                aspectPreset = preset,
+                dubbedParts = emptyList(),
+                dubbingState = DubbingUiState.Idle,
+                renderState = RenderUiState.Idle
+            )
+        }
+    }
+
+    fun setScreenFitMode(mode: ScreenFitMode) {
+        _uiState.update {
+            it.copy(
+                screenFitMode = mode,
+                dubbedParts = emptyList(),
+                dubbingState = DubbingUiState.Idle,
+                renderState = RenderUiState.Idle
+            )
+        }
+    }
+
+    fun setBlurStyle(style: BlurMaskStyle) {
+        _uiState.update {
+            it.copy(
+                blurConfig = it.blurConfig.copy(style = style),
+                dubbedParts = emptyList(),
+                dubbingState = DubbingUiState.Idle,
+                renderState = RenderUiState.Idle
+            )
+        }
+    }
+
+    fun updateBlurAxis(y: Int? = null, height: Int? = null, width: Int? = null, strength: Int? = null) {
+        _uiState.update { state ->
+            val current = state.blurConfig
+            state.copy(
+                blurConfig = current.copy(
+                    yPercent = y?.coerceIn(-50, 50) ?: current.yPercent,
+                    heightPercent = height?.coerceIn(-50, 50) ?: current.heightPercent,
+                    widthPercent = width?.coerceIn(-50, 50) ?: current.widthPercent,
+                    strengthPercent = strength?.coerceIn(-50, 50) ?: current.strengthPercent
+                ),
+                dubbedParts = emptyList(),
+                dubbingState = DubbingUiState.Idle,
+                renderState = RenderUiState.Idle
+            )
+        }
+    }
+
+    fun resetBlurToZero() {
+        _uiState.update {
+            it.copy(
+                blurConfig = it.blurConfig.copy(enabled = true, yPercent = 0, heightPercent = 0, widthPercent = 0, strengthPercent = 0),
+                dubbedParts = emptyList(),
+                dubbingState = DubbingUiState.Idle,
+                renderState = RenderUiState.Idle
+            )
+        }
+        emitToast("Reset Blur Mask to 0% center")
+    }
+
+    fun setBlurEnabled(enabled: Boolean) {
+        _uiState.update {
+            it.copy(
+                blurConfig = it.blurConfig.copy(enabled = enabled),
+                dubbedParts = emptyList(),
+                dubbingState = DubbingUiState.Idle,
+                renderState = RenderUiState.Idle
+            )
+        }
+    }
+
+    fun selectVoicePersona(persona: VoicePersona) {
+        _uiState.update {
+            it.copy(
+                selectedVoice = persona,
+                dubbedParts = emptyList(),
+                dubbingState = DubbingUiState.Idle,
+                renderState = RenderUiState.Idle
+            )
+        }
+    }
+
+    fun updateVoiceRate(rate: Float) {
+        _uiState.update {
+            it.copy(
+                voiceRate = rate.coerceIn(0.75f, 1.50f),
+                dubbedParts = emptyList(),
+                dubbingState = DubbingUiState.Idle,
+                renderState = RenderUiState.Idle
+            )
+        }
+    }
+
+    fun updateAudioMixSettings(
+        narrationGain: Int? = null,
+        originalBgm: Int? = null,
+        autoDuck: Boolean? = null
+    ) {
+        _uiState.update { state ->
+            val current = state.audioMixSettings
+            state.copy(
+                audioMixSettings = current.copy(
+                    narrationGainPercent = narrationGain?.coerceIn(70, 150) ?: current.narrationGainPercent,
+                    originalBgmPercent = originalBgm?.coerceIn(0, 60) ?: current.originalBgmPercent,
+                    autoDuckingEnabled = autoDuck ?: current.autoDuckingEnabled
+                ),
+                dubbedParts = emptyList(),
+                dubbingState = DubbingUiState.Idle,
+                renderState = RenderUiState.Idle
+            )
+        }
+    }
+
+    fun testSelectedVoiceSample() {
+        val state = _uiState.value
+        val defaultSample = if (state.selectedVoice.gender == VoiceGender.MALE) {
+            "မင်္ဂလာပါ၊ ဒီနေ့ ဇာတ်ကားအကျဉ်းချုပ်ကို ကျွန်တော်က ပြောပြပေးသွားမှာ ဖြစ်ပါတယ်။"
+        } else {
+            "မင်္ဂလာပါ၊ ဒီနေ့ ဇာတ်ကားအကျဉ်းချုပ်ကို ကျွန်မက ပြောပြပေးသွားမှာ ဖြစ်ပါတယ်။"
+        }
+        val sample = state.scenes.firstOrNull()?.burmeseText?.takeIf { it.isNotBlank() } ?: defaultSample
+        audioPreviewJob?.cancel()
+        audioPreviewJob = viewModelScope.launch {
+            _uiState.update { it.copy(isAudioPreviewLoading = true) }
+            try {
+                val res = voiceoverManager.previewVoiceWithAi(sample, state.selectedVoice, state.voiceRate)
+                when {
+                    res.played && res.usedGeminiAi ->
+                        emitToast("Playing Gemini AI Voice: ${state.selectedVoice.label}")
+                    res.played ->
+                        emitToast("Device TTS Fallback (${state.selectedVoice.shortBadge}): ${res.failureReason ?: "Offline"}")
+                    else ->
+                        emitToast("Voice preview unavailable (${res.failureReason ?: "Offline"}); preset saved")
+                }
+            } finally {
+                _uiState.update { it.copy(isAudioPreviewLoading = false) }
+            }
+        }
+    }
+
+    fun playExtractedOriginalAudio(part: ScenePart) {
+        val path = part.extractedAudioPath
+        if (path.isNullOrBlank()) {
+            emitToast("Extract original audio first in Step 3")
+            return
+        }
+        val file = File(path)
+        if (!file.exists()) {
+            emitToast("Original audio clip not found; tap Extract Audio again")
+            return
+        }
+        audioPreviewJob?.cancel()
+        audioPreviewJob = viewModelScope.launch {
+            val played = voiceoverManager.playAudioFile(file)
+            if (played) {
+                emitToast("Playing Original Audio • Part #${part.id}")
+            } else {
+                emitToast("Unable to play Part #${part.id} audio clip")
+            }
+        }
+    }
+
+    fun previewPartBurmeseVoice(part: ScenePart) {
+        val state = _uiState.value
+        val text = part.burmeseText.ifBlank { part.originalText }.trim()
+        if (text.isEmpty()) {
+            emitToast("Enter or translate Burmese text for Part #${part.id} first")
+            return
+        }
+        audioPreviewJob?.cancel()
+        audioPreviewJob = viewModelScope.launch {
+            _uiState.update { it.copy(isAudioPreviewLoading = true) }
+            try {
+                val res = voiceoverManager.previewVoiceWithAi(text, state.selectedVoice, state.voiceRate)
+                when {
+                    res.played && res.usedGeminiAi ->
+                        emitToast("Previewing Part #${part.id} • Gemini AI (${state.selectedVoice.shortBadge})")
+                    res.played ->
+                        emitToast("Previewing Part #${part.id} • Device TTS Fallback (${state.selectedVoice.shortBadge})")
+                    else ->
+                        emitToast("Unable to preview Burmese voice right now")
+                }
+            } finally {
+                _uiState.update { it.copy(isAudioPreviewLoading = false) }
+            }
+        }
+    }
+
+    fun scrubDubbedPreview(fraction: Float) {
+        val dur = dubbedPreviewPlayer.duration.coerceAtLeast(_uiState.value.dubbedPreviewDurationMs)
+        if (dur > 0L) {
+            val targetMs = (fraction.coerceIn(0f, 1f) * dur).toLong()
+            dubbedPreviewPlayer.seekTo(targetMs)
+            _uiState.update { it.copy(dubbedPreviewPositionMs = targetMs) }
+        }
+    }
+
+    fun scrubRenderedVideo(fraction: Float) {
+        val dur = renderedPlayer.duration.coerceAtLeast(_uiState.value.renderedDurationMs)
+        if (dur > 0L) {
+            val targetMs = (fraction.coerceIn(0f, 1f) * dur).toLong()
+            renderedPlayer.seekTo(targetMs)
+            _uiState.update { it.copy(renderedPositionMs = targetMs) }
+        }
+    }
+
+    fun seekRenderedRelative(deltaMs: Long) {
+        val dur = renderedPlayer.duration.coerceAtLeast(_uiState.value.renderedDurationMs)
+        val current = renderedPlayer.currentPosition.coerceAtLeast(0L)
+        val target = (current + deltaMs).coerceIn(0L, dur.coerceAtLeast(0L))
+        renderedPlayer.seekTo(target)
+        _uiState.update { it.copy(renderedPositionMs = target) }
+    }
+
+    fun toggleRenderedMute() {
+        val nextMute = !_uiState.value.isRenderedMuted
+        renderedPlayer.volume = if (nextMute) 0f else 1f
+        _uiState.update { it.copy(isRenderedMuted = nextMute) }
+    }
+
+    fun dismissRenderCompletedModal() {
+        _uiState.update { it.copy(showRenderCompletedModal = false) }
+    }
+
+    fun setSourceAudioLanguage(language: SourceAudioLanguage) {
+        _uiState.update { it.copy(sourceAudioLanguage = language) }
+    }
+
+    fun setParallelWorkers(workers: Int) {
+        _uiState.update { it.copy(parallelWorkers = workers.coerceIn(1, 5)) }
+    }
+
+    fun cancelActiveJob() {
+        activeRenderJob?.cancel()
+        activeRenderJob = null
+        voiceoverManager.stop()
+        _uiState.update { state ->
+            state.copy(
+                aiState = if (state.aiState is AiUiState.Loading) AiUiState.Idle else state.aiState,
+                retranscribingPartId = null,
+                audioTranslateState = if (state.audioTranslateState is AudioTranslateUiState.Processing) AudioTranslateUiState.Idle else state.audioTranslateState,
+                dubbingState = if (state.dubbingState is DubbingUiState.Dubbing) DubbingUiState.Idle else state.dubbingState,
+                renderState = if (state.renderState is RenderUiState.Rendering) RenderUiState.Idle else state.renderState
+            )
+        }
+        emitToast("Operation cancelled")
+    }
+
+    fun updateSceneOriginalText(partId: Int, newText: String) {
+        _uiState.update { state ->
+            val updated = state.scenes.map { part ->
+                if (part.id == partId) part.copy(originalText = newText) else part
+            }
+            state.copy(
+                scenes = updated,
+                dubbedParts = emptyList(),
+                perPartRenderPercent = emptyMap(),
+                dubbingState = DubbingUiState.Idle,
+                renderState = RenderUiState.Idle
+            )
+        }
+    }
+
+    fun updateSceneBurmeseText(partId: Int, newText: String) {
+        _uiState.update { state ->
+            val updated = state.scenes.map { part ->
+                if (part.id == partId) part.copy(burmeseText = newText) else part
+            }
+            state.copy(
+                scenes = updated,
+                dubbedParts = emptyList(),
+                perPartRenderPercent = emptyMap(),
+                dubbingState = DubbingUiState.Idle,
+                renderState = RenderUiState.Idle
+            )
+        }
+    }
+
+    fun buildCopyAllPayload(): String {
+        val state = _uiState.value
+        _uiState.update { it.copy(copyPromptSynced = true) }
+        return buildTranslationPromptPayload(state.scenes, state.sourceAudioLanguage)
+    }
+
+    fun buildSinglePartCopyPayload(part: ScenePart): String {
+        val text = part.burmeseText.ifBlank { part.originalText }.ifBlank { "Scene dialogue" }.trim()
+        return "[Part ${part.id} • ${part.startFormatted} - ${part.endFormatted}]\n$text"
+    }
+
+    fun applyBulkPastedTranslations(rawText: String) {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) {
+            emitToast("Please paste translated text first")
+            return
+        }
+
+        val (updated, matchedCount) = parseBulkTranslationPayload(
+            rawText = trimmed,
+            existingScenes = _uiState.value.scenes,
+            chunkSec = DEFAULT_SCENE_CHUNK_SEC.toLong()
+        )
+
+        _uiState.update {
+            it.copy(
+                scenes = updated,
+                pasteTranslationSynced = true,
+                dubbedParts = emptyList(),
+                perPartRenderPercent = emptyMap(),
+                activeDubbedPreviewIndex = 0,
+                dubbingState = DubbingUiState.Idle,
+                renderState = RenderUiState.Idle,
+                audioTranslateState = AudioTranslateUiState.Completed(
+                    partsCount = updated.size,
+                    extractedCount = updated.count { p -> !p.extractedAudioPath.isNullOrBlank() }
+                )
+            )
+        }
+        emitToast("Successfully matched $matchedCount translated parts 1-to-1")
+    }
+
+    // STEP 2: Media3 Transformer pipeline -> Detect >=3s silence + split into 20s MP4 segments + Gemini AI narration
+    fun runStep2SilenceCutSplitAndNarration() {
+        val state = _uiState.value
+        val sourceUri = state.selectedVideoUri
+        if (sourceUri == null) {
+            emitToast("Select a movie video in Step (1) first")
+            setStudioStep(1)
+            return
+        }
+
+        activeRenderJob?.cancel()
+        voiceoverManager.stop()
+        if (splitPreviewPlayer.isPlaying) {
+            splitPreviewPlayer.pause()
+        }
+
+        activeRenderJob = viewModelScope.launch {
+            try {
+                _uiState.update {
+                    it.copy(
+                        aiState = AiUiState.Loading("1/3 Media3 Transformer scanning audio for ≥3s silent gaps..."),
+                        activeSplitPreviewPartId = null,
+                        audioTranslateState = AudioTranslateUiState.Idle,
+                        dubbingState = DubbingUiState.Idle,
+                        dubbedParts = emptyList(),
+                        activeDubbedPreviewIndex = 0,
+                        renderState = RenderUiState.Idle
+                    )
+                }
+
+                val durationMs = state.totalPlaybackMs.takeIf { it > 0L }
+                    ?: (state.videoDurationSec.coerceAtLeast(10L) * 1000L)
+
+                val plan = Media3TransformerPipeline.detectSilenceAndPlan20sSegments(
+                    context = appContext,
+                    uri = sourceUri,
+                    durationMs = durationMs,
+                    minSilenceMs = 3000L,
+                    chunkMs = DEFAULT_SCENE_CHUNK_SEC * 1000L,
+                    onProgress = { pct ->
+                        _uiState.update { current ->
+                            if (current.aiState is AiUiState.Loading) {
+                                current.copy(
+                                    aiState = AiUiState.Loading("1/3 Media3 detecting ≥3s silent gaps ($pct%)...")
+                                )
+                            } else {
+                                current
+                            }
+                        }
+                    }
+                )
+
+                val splitScenes = plan.partChunks.mapIndexed { idx, segs ->
+                    val startSec = (segs.firstOrNull()?.startMs ?: 0L) / 1000L
+                    val endSec = ((segs.lastOrNull()?.endMs ?: ((startSec + 1L) * 1000L)) / 1000L)
+                        .coerceAtLeast(startSec + 1L)
+                    val existing = state.scenes.getOrNull(idx)
+                    ScenePart(
+                        id = idx + 1,
+                        startSec = startSec,
+                        endSec = endSec,
+                        originalText = existing?.originalText.orEmpty(),
+                        burmeseText = existing?.burmeseText.orEmpty(),
+                        sourceSegments = segs,
+                        splitVideoPath = null
+                    )
+                }
+
+                _uiState.update {
+                    it.copy(
+                        scenes = splitScenes,
+                        aiState = AiUiState.Loading(
+                            "2/3 Media3 Transformer splitting into ${splitScenes.size} × 20s MP4 segments (0%)..."
+                        )
+                    )
+                }
+                val projectKey = sourceUri.toString()
+                _currentProjectKey.value = projectKey
+                segmentRepo.syncProjectSegments(
+                    projectKey = projectKey,
+                    movieTitle = state.videoName,
+                    scenes = splitScenes,
+                    resetExistingStatus = true
+                )
+
+                val splitDir = File(appContext.cacheDir, "split_parts")
+                val splitResult = Media3TransformerPipeline.splitVideoInto20sSegments(
+                    context = appContext,
+                    sourceUri = sourceUri,
+                    partChunks = plan.partChunks,
+                    outputDir = splitDir,
+                    onPartReady = { partIdx, splitFile ->
+                        _uiState.update { current ->
+                            val updated = current.scenes.mapIndexed { idx, part ->
+                                if (idx == partIdx) part.copy(splitVideoPath = splitFile.absolutePath) else part
+                            }
+                            current.copy(scenes = updated)
+                        }
+                        viewModelScope.launch {
+                            segmentRepo.updateSegmentStatus(
+                                projectKey = projectKey,
+                                partNumber = partIdx + 1,
+                                status = SegmentProcessingStatus.PENDING,
+                                progressPercent = 100,
+                                stageMessage = "20s MP4 clip split & ready"
+                            )
+                        }
+                    },
+                    onProgress = { pct, curPart, totParts ->
+                        _uiState.update { current ->
+                            if (current.aiState is AiUiState.Loading) {
+                                current.copy(
+                                    aiState = AiUiState.Loading(
+                                        "2/3 Media3 splitting 20s segment $curPart/$totParts ($pct%)..."
+                                    )
+                                )
+                            } else {
+                                current
+                            }
+                        }
+                    }
+                )
+
+                splitResult.onFailure { err ->
+                    Log.e(TAG, "Media3 20s segment splitting failed", err)
+                    _uiState.update {
+                        it.copy(
+                            aiState = AiUiState.Error(
+                                err.localizedMessage ?: "Media3 failed splitting video into 20s segments."
+                            )
+                        )
+                    }
+                    return@launch
+                }
+
+                _uiState.update {
+                    it.copy(
+                        aiState = AiUiState.Loading("3/3 Generating Burmese recap narration for ${splitScenes.size} × 20s parts (0%)...")
+                    )
+                }
+
+                val currentScenesAfterSplit = _uiState.value.scenes
+                val targetFrames = (currentScenesAfterSplit.size / 15).coerceIn(4, 12)
+                val frames = VideoStudioEngine.extractKeyFrames(appContext, sourceUri, frameCount = targetFrames)
+                val aiResult = aiRepo.generateSmoothBurmeseRecap(
+                    videoTitle = state.videoName,
+                    scenes = currentScenesAfterSplit,
+                    sampledFrames = frames,
+                    onBatchCompleted = { batchScripts, _, pct ->
+                        val byPartNum = batchScripts.associateBy { it.partNumber }
+                        _uiState.update { current ->
+                            val updatedScenes = current.scenes.map { existing ->
+                                val matched = byPartNum[existing.id]
+                                if (matched != null) {
+                                    existing.copy(
+                                        originalText = existing.originalText.ifBlank { matched.originalSummary },
+                                        burmeseText = matched.burmeseNarration.ifBlank { existing.burmeseText }
+                                    )
+                                } else {
+                                    existing
+                                }
+                            }
+                            current.copy(
+                                scenes = updatedScenes,
+                                aiState = AiUiState.Loading(
+                                    "3/3 Crafting Burmese recap across ${currentScenesAfterSplit.size} parts ($pct%)..."
+                                )
+                            )
+                        }
+                        viewModelScope.launch {
+                            segmentRepo.updateBatchStatus(
+                                projectKey = projectKey,
+                                partNumbers = batchScripts.map { it.partNumber },
+                                status = SegmentProcessingStatus.TRANSLATING,
+                                progressPercent = 100,
+                                stageMessage = "Burmese recap script ready"
+                            )
+                        }
+                    }
+                )
+
+                aiResult.onSuccess { (summary, generatedParts) ->
+                    val byPartNum = generatedParts.associateBy { it.partNumber }
+                    val narratedScenes = _uiState.value.scenes.mapIndexed { idx, existing ->
+                        val matched = byPartNum[existing.id] ?: generatedParts.getOrNull(idx)
+                        if (matched != null) {
+                            existing.copy(
+                                originalText = existing.originalText.ifBlank { matched.originalSummary },
+                                burmeseText = matched.burmeseNarration.ifBlank { existing.burmeseText }
+                            )
+                        } else {
+                            existing
+                        }
+                    }
+
+                    val outputPreview = buildString {
+                        if (plan.removedSilenceCount > 0) {
+                            appendLine("Media3 cut ${plan.removedSilenceCount} silent gap(s) ≥3s (${plan.removedSilenceSec}s cut) and split ${narratedScenes.size} × 20s MP4 clips.")
+                        } else {
+                            appendLine("Media3 scanned audio (0 silent gaps ≥3s) and split ${narratedScenes.size} × 20s MP4 clips.")
+                        }
+                        if (summary.isNotBlank()) {
+                            appendLine(summary)
+                        }
+                    }.trim()
+
+                    _uiState.update {
+                        it.copy(
+                            scenes = narratedScenes,
+                            aiState = AiUiState.Success(
+                                badgeText = "Media3 Split + AI Narration Ready",
+                                metaText = "Cut ${plan.removedSilenceCount} gaps • ${narratedScenes.size} × 20s MP4s",
+                                outputText = outputPreview
+                            )
+                        )
+                    }
+                    emitToast("Media3 split ${narratedScenes.size} × 20s MP4 parts & generated Burmese recap!")
+                }.onFailure { err ->
+                    Log.e(TAG, "Step 2 AI recap error", err)
+                    _uiState.update {
+                        it.copy(
+                            aiState = AiUiState.Error(
+                                err.localizedMessage ?: "Gemini AI generation failed. Please check network & try again."
+                            )
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Unexpected error in Step 2", e)
+                _uiState.update {
+                    it.copy(aiState = AiUiState.Error(e.localizedMessage ?: "Unexpected AI error"))
+                }
+            }
+        }
+    }
+
+    fun previewSplitSegmentInStep2(part: ScenePart) {
+        if (_uiState.value.activeSplitPreviewPartId == part.id &&
+            splitPreviewPlayer.playbackState != Player.STATE_IDLE
+        ) {
+            if (splitPreviewPlayer.isPlaying) {
+                splitPreviewPlayer.pause()
+            } else {
+                splitPreviewPlayer.play()
+            }
+            return
+        }
+        val splitFile = part.splitVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+        val sourceUri = _uiState.value.selectedVideoUri
+        if (splitFile != null) {
+            val uri = VideoStudioEngine.getShareableFileUri(appContext, splitFile)
+            splitPreviewPlayer.setMediaItem(MediaItem.fromUri(uri))
+        } else if (sourceUri != null) {
+            val seg = part.sourceSegments.firstOrNull()
+            val startMs = seg?.startMs ?: (part.startSec * 1000L)
+            val endMs = (part.sourceSegments.lastOrNull()?.endMs ?: (part.endSec * 1000L))
+                .coerceAtLeast(startMs + 500L)
+            val clipped = MediaItem.Builder()
+                .setUri(sourceUri)
+                .setClippingConfiguration(
+                    MediaItem.ClippingConfiguration.Builder()
+                        .setStartPositionMs(startMs)
+                        .setEndPositionMs(endMs)
+                        .build()
+                )
+                .build()
+            splitPreviewPlayer.setMediaItem(clipped)
+        } else {
+            emitToast("Select a movie video in Step (1) first")
+            return
+        }
+        splitPreviewPlayer.prepare()
+        splitPreviewPlayer.play()
+        _uiState.update {
+            it.copy(
+                activeSplitPreviewPartId = part.id,
+                splitPreviewPositionMs = 0L
+            )
+        }
+    }
+
+    fun scrubSplitPreview(fraction: Float) {
+        val dur = splitPreviewPlayer.duration.coerceAtLeast(_uiState.value.splitPreviewDurationMs)
+        if (dur > 0L) {
+            val targetMs = (fraction.coerceIn(0f, 1f) * dur).toLong()
+            splitPreviewPlayer.seekTo(targetMs)
+            _uiState.update { it.copy(splitPreviewPositionMs = targetMs) }
+        }
+    }
+
+    // STEP 3: Extract original audio from all 20s parts & translate to Burmese
+    fun runStep3ExtractAudioAndTranslate() {
+        val state = _uiState.value
+        val sourceUri = state.selectedVideoUri
+        if (sourceUri == null) {
+            emitToast("Select a movie video in Step (1) first")
+            setStudioStep(1)
+            return
+        }
+
+        activeRenderJob?.cancel()
+        voiceoverManager.stop()
+
+        activeRenderJob = viewModelScope.launch {
+            try {
+                _uiState.update {
+                    it.copy(
+                        copyPromptSynced = false,
+                        pasteTranslationSynced = false,
+                        audioTranslateState = AudioTranslateUiState.Processing(
+                            progressPercent = 4,
+                            statusText = "1/2 Extracting original audio from all 20s parts..."
+                        ),
+                        dubbingState = DubbingUiState.Idle,
+                        dubbedParts = emptyList(),
+                        perPartRenderPercent = emptyMap(),
+                        renderState = RenderUiState.Idle
+                    )
+                }
+
+                val scenesToProcess = ensureSegmentedScenes(sourceUri, state) { splitMsg ->
+                    _uiState.update { current ->
+                        if (current.audioTranslateState is AudioTranslateUiState.Processing) {
+                            current.copy(
+                                audioTranslateState = AudioTranslateUiState.Processing(
+                                    progressPercent = 3,
+                                    statusText = splitMsg
+                                )
+                            )
+                        } else {
+                            current
+                        }
+                    }
+                }
+                val projectKey = sourceUri.toString()
+                _currentProjectKey.value = projectKey
+                segmentRepo.updateBatchStatus(
+                    projectKey = projectKey,
+                    partNumbers = scenesToProcess.map { it.id },
+                    status = SegmentProcessingStatus.EXTRACTING_AUDIO,
+                    progressPercent = 15,
+                    stageMessage = "Extracting 16kHz WAV audio..."
+                )
+                val audioDir = File(appContext.cacheDir, "extracted_audio")
+                val prepResult = SegmentAudioPrepService.extractAndPrepareAll(
+                    context = appContext,
+                    sourceUri = sourceUri,
+                    scenes = scenesToProcess,
+                    outputDir = audioDir,
+                    onProgress = { pct, statusDesc ->
+                        val scaled = (4 + pct * 0.40f).toInt().coerceIn(4, 44)
+                        _uiState.update { current ->
+                            if (current.audioTranslateState is AudioTranslateUiState.Processing) {
+                                current.copy(
+                                    audioTranslateState = AudioTranslateUiState.Processing(
+                                        progressPercent = scaled,
+                                        statusText = "1/2 $statusDesc"
+                                    )
+                                )
+                            } else {
+                                current
+                            }
+                        }
+                    }
+                )
+
+                val extractedMap = prepResult.extractedFilesByPartIndex
+                val scenesWithAudioPaths = prepResult.updatedScenes
+
+                segmentRepo.updateBatchStatus(
+                    projectKey = projectKey,
+                    partNumbers = scenesWithAudioPaths.map { it.id },
+                    status = SegmentProcessingStatus.TRANSLATING,
+                    progressPercent = 25,
+                    stageMessage = "Gemini transcribing & translating to Burmese..."
+                )
+
+                _uiState.update {
+                    it.copy(
+                        scenes = scenesWithAudioPaths,
+                        audioTranslateState = AudioTranslateUiState.Processing(
+                            progressPercent = 48,
+                            statusText = "2/2 Gemini (${state.parallelWorkers} Workers • ${state.sourceAudioLanguage.label}) translating ${scenesWithAudioPaths.size} parts..."
+                        )
+                    )
+                }
+
+                val translateResult = aiRepo.transcribeAndTranslateAudioParts(
+                    videoTitle = state.videoName,
+                    scenes = scenesWithAudioPaths,
+                    audioFilesByPartIndex = extractedMap,
+                    preparedAudioByPartIndex = prepResult.preparedByPartIndex,
+                    sourceLanguage = state.sourceAudioLanguage,
+                    parallelWorkers = state.parallelWorkers,
+                    onBatchCompleted = { batchScripts, batchPct ->
+                        val byPartNum = batchScripts.associateBy { it.partNumber }
+                        val scaled = (48 + batchPct * 0.50f).toInt().coerceIn(48, 99)
+                        _uiState.update { current ->
+                            val updatedScenes = current.scenes.map { existing ->
+                                val matched = byPartNum[existing.id]
+                                if (matched != null) {
+                                    existing.copy(
+                                        originalText = matched.originalSummary.takeIf { it.isNotBlank() } ?: existing.originalText,
+                                        burmeseText = matched.burmeseNarration.takeIf { it.isNotBlank() } ?: existing.burmeseText
+                                    )
+                                } else {
+                                    existing
+                                }
+                            }
+                            current.copy(
+                                scenes = updatedScenes,
+                                audioTranslateState = if (current.audioTranslateState is AudioTranslateUiState.Processing) {
+                                    AudioTranslateUiState.Processing(
+                                        progressPercent = scaled,
+                                        statusText = "2/2 Transcribing & translating to Burmese ($batchPct%)..."
+                                    )
+                                } else {
+                                    current.audioTranslateState
+                                }
+                            )
+                        }
+                        viewModelScope.launch {
+                            segmentRepo.updateBatchStatus(
+                                projectKey = projectKey,
+                                partNumbers = batchScripts.map { it.partNumber },
+                                status = SegmentProcessingStatus.TRANSLATING,
+                                progressPercent = 100,
+                                stageMessage = "Burmese script translated"
+                            )
+                        }
+                    }
+                )
+
+                translateResult.onSuccess { translatedParts ->
+                    val byPartNum = translatedParts.associateBy { it.partNumber }
+                    val updatedScenes = _uiState.value.scenes.mapIndexed { idx, existing ->
+                        val matched = byPartNum[existing.id] ?: translatedParts.getOrNull(idx)
+                        val audioPath = extractedMap[idx]?.absolutePath
+                        existing.copy(
+                            originalText = matched?.originalSummary?.takeIf { it.isNotBlank() } ?: existing.originalText,
+                            burmeseText = matched?.burmeseNarration?.takeIf { it.isNotBlank() } ?: existing.burmeseText,
+                            extractedAudioPath = audioPath ?: existing.extractedAudioPath
+                        )
+                    }
+                    segmentRepo.updateBatchStatus(
+                        projectKey = projectKey,
+                        partNumbers = updatedScenes.map { it.id },
+                        status = SegmentProcessingStatus.TRANSLATING,
+                        progressPercent = 100,
+                        stageMessage = "Burmese translation ready for dubbing"
+                    )
+
+                    _uiState.update {
+                        it.copy(
+                            scenes = updatedScenes,
+                            audioTranslateState = AudioTranslateUiState.Completed(
+                                partsCount = updatedScenes.size,
+                                extractedCount = extractedMap.size
+                            )
+                        )
+                    }
+                    emitToast("Extracted original text & translated ${updatedScenes.size} × 20s parts to Burmese!")
+                }.onFailure { err ->
+                    Log.e(TAG, "Step 3 audio translation error", err)
+                    val errMsg = err.localizedMessage ?: "Audio extraction/translation failed."
+                    segmentRepo.updateBatchStatus(
+                        projectKey = projectKey,
+                        partNumbers = scenesWithAudioPaths.map { it.id },
+                        status = SegmentProcessingStatus.FAILED,
+                        progressPercent = 0,
+                        stageMessage = errMsg
+                    )
+                    _uiState.update {
+                        it.copy(
+                            audioTranslateState = AudioTranslateUiState.Error(errMsg)
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Unexpected error in Step 3", e)
+                _uiState.update {
+                    it.copy(audioTranslateState = AudioTranslateUiState.Error(e.localizedMessage ?: "Unexpected Step 3 error"))
+                }
+            }
+        }
+    }
+
+    fun retranscribeSinglePartInStep3(part: ScenePart) {
+        val state = _uiState.value
+        val sourceUri = state.selectedVideoUri ?: run {
+            emitToast("Select a movie video in Step (1) first")
+            return
+        }
+        val projectKey = sourceUri.toString()
+        viewModelScope.launch {
+            _uiState.update { it.copy(retranscribingPartId = part.id) }
+            try {
+                segmentRepo.updateSegmentStatus(
+                    projectKey = projectKey,
+                    partNumber = part.id,
+                    status = SegmentProcessingStatus.EXTRACTING_AUDIO,
+                    progressPercent = 40,
+                    stageMessage = "Extracting audio clip..."
+                )
+                var audioFile = part.extractedAudioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 44L }
+                if (audioFile == null) {
+                    val audioDir = File(appContext.cacheDir, "extracted_audio")
+                    audioFile = SegmentAudioPrepService.extractSinglePartAudioSafe(
+                        context = appContext,
+                        sourceUri = sourceUri,
+                        part = part,
+                        outputDir = audioDir
+                    )
+                }
+                segmentRepo.updateSegmentStatus(
+                    projectKey = projectKey,
+                    partNumber = part.id,
+                    status = SegmentProcessingStatus.TRANSLATING,
+                    progressPercent = 65,
+                    stageMessage = "Re-translating with Gemini..."
+                )
+                val result = aiRepo.transcribeSingleAudioPart(
+                    videoTitle = state.videoName,
+                    part = part,
+                    audioFile = audioFile,
+                    sourceLanguage = state.sourceAudioLanguage
+                )
+                result.onSuccess { script ->
+                    segmentRepo.updateSegmentStatus(
+                        projectKey = projectKey,
+                        partNumber = part.id,
+                        status = SegmentProcessingStatus.TRANSLATING,
+                        progressPercent = 100,
+                        stageMessage = "Burmese script re-translated"
+                    )
+                    _uiState.update { current ->
+                        val updated = current.scenes.map { existing ->
+                            if (existing.id == part.id) {
+                                existing.copy(
+                                    originalText = script.originalSummary.ifBlank { existing.originalText },
+                                    burmeseText = script.burmeseNarration.ifBlank { existing.burmeseText },
+                                    extractedAudioPath = audioFile?.absolutePath ?: existing.extractedAudioPath
+                                )
+                            } else {
+                                existing
+                            }
+                        }
+                        current.copy(scenes = updated, retranscribingPartId = null)
+                    }
+                    emitToast("Re-transcribed Part #${part.id}")
+                }.onFailure { err ->
+                    val errMsg = err.localizedMessage ?: "Error"
+                    segmentRepo.updateSegmentStatus(
+                        projectKey = projectKey,
+                        partNumber = part.id,
+                        status = SegmentProcessingStatus.FAILED,
+                        progressPercent = 0,
+                        stageMessage = errMsg
+                    )
+                    _uiState.update { it.copy(retranscribingPartId = null) }
+                    emitToast("Part #${part.id} failed: $errMsg")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(retranscribingPartId = null) }
+                emitToast("Re-transcribe failed: ${e.localizedMessage ?: "Error"}")
+            }
+        }
+    }
+
+    // STEP 4: Dub Burmese voiceover onto all 20s parts for preview & saving
+    fun runStep4DubAllParts() {
+        val state = _uiState.value
+        val sourceUri = state.selectedVideoUri
+        if (sourceUri == null) {
+            emitToast("Select a movie video in Step (1) first")
+            setStudioStep(1)
+            return
+        }
+
+        activeRenderJob?.cancel()
+        voiceoverManager.stop()
+
+        activeRenderJob = viewModelScope.launch {
+            try {
+                _uiState.update {
+                    it.copy(
+                        dubbingState = DubbingUiState.Dubbing(
+                            progressPercent = 2,
+                            statusText = "Preparing Burmese voiceover dubbing..."
+                        ),
+                        renderState = RenderUiState.Idle
+                    )
+                }
+
+                val scenesToDub = ensureSegmentedScenes(sourceUri, state) { splitMsg ->
+                    _uiState.update { current ->
+                        if (current.dubbingState is DubbingUiState.Dubbing) {
+                            current.copy(
+                                dubbingState = DubbingUiState.Dubbing(
+                                    progressPercent = 2,
+                                    statusText = splitMsg
+                                )
+                            )
+                        } else {
+                            current
+                        }
+                    }
+                }
+                val dubbed = dubAllPartsSuspend(
+                    sourceUri = sourceUri,
+                    scenes = scenesToDub,
+                    progressMode = DubProgressMode.STEP4
+                ) ?: return@launch
+
+                dubbed.firstOrNull()?.let { firstPart ->
+                    dubbedPreviewPlayer.setMediaItem(MediaItem.fromUri(firstPart.outputUri))
+                    dubbedPreviewPlayer.prepare()
+                }
+
+                _uiState.update {
+                    it.copy(
+                        dubbedParts = dubbed,
+                        activeDubbedPreviewIndex = 0,
+                        dubbingState = DubbingUiState.Completed(dubbed.size)
+                    )
+                }
+                emitToast("Dubbed all ${dubbed.size} × 20s parts! Preview or save in Step 4.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Unexpected error in Step 4", e)
+                _uiState.update {
+                    it.copy(dubbingState = DubbingUiState.Error(e.localizedMessage ?: "Unexpected dubbing error"))
+                }
+            }
+        }
+    }
+
+    fun selectDubbedPartInStep4(index: Int) {
+        val parts = _uiState.value.dubbedParts
+        if (parts.isEmpty()) return
+        val safeIdx = index.coerceIn(0, parts.size - 1)
+        if (safeIdx == _uiState.value.activeDubbedPreviewIndex &&
+            dubbedPreviewPlayer.playbackState != Player.STATE_IDLE
+        ) {
+            if (dubbedPreviewPlayer.isPlaying) {
+                dubbedPreviewPlayer.pause()
+            } else {
+                dubbedPreviewPlayer.play()
+            }
+            return
+        }
+        val target = parts[safeIdx]
+        dubbedPreviewPlayer.setMediaItem(MediaItem.fromUri(target.outputUri))
+        dubbedPreviewPlayer.prepare()
+        dubbedPreviewPlayer.play()
+        _uiState.update { it.copy(activeDubbedPreviewIndex = safeIdx) }
+    }
+
+    fun previewDubbedPartOnStep5(index: Int) {
+        val parts = _uiState.value.dubbedParts
+        if (parts.isEmpty()) return
+        val safeIdx = index.coerceIn(0, parts.size - 1)
+        val target = parts[safeIdx]
+        renderedPlayer.setMediaItem(MediaItem.fromUri(target.outputUri))
+        renderedPlayer.prepare()
+        renderedPlayer.play()
+        _uiState.update { it.copy(activeStep5PreviewPartNum = target.partNumber) }
+        emitToast("Previewing Part #${target.partNumber}")
+    }
+
+    fun playFullCombinedMovieOnStep5() {
+        val completed = _uiState.value.renderState as? RenderUiState.Completed ?: return
+        renderedPlayer.setMediaItem(MediaItem.fromUri(completed.outputUri))
+        renderedPlayer.prepare()
+        renderedPlayer.play()
+        _uiState.update { it.copy(activeStep5PreviewPartNum = null) }
+    }
+
+    fun saveDubbedPartToMovies(part: RenderedMp4Part) {
+        viewModelScope.launch {
+            val result = VideoStudioEngine.saveMp4ToMovies(
+                context = appContext,
+                sourceFile = File(part.filePath),
+                displayName = part.fileName
+            )
+            result.onSuccess {
+                emitToast("Saved Part #${part.partNumber} to Movies/HMA Movie Recap/${part.fileName}")
+            }.onFailure { err ->
+                emitToast("Save failed: ${err.localizedMessage ?: "Error"}")
+            }
+        }
+    }
+
+    // STEP 5: Combine all Burmese-dubbed 20s parts into 1 single final MP4
+    fun startRenderMp4() {
+        val state = _uiState.value
+        val sourceUri = state.selectedVideoUri
+        if (sourceUri == null) {
+            emitToast("Select a movie video in Step (1) first")
+            setStudioStep(1)
+            return
+        }
+
+        activeRenderJob?.cancel()
+        voiceoverManager.stop()
+        if (dubbedPreviewPlayer.isPlaying) {
+            dubbedPreviewPlayer.pause()
+        }
+
+        activeRenderJob = viewModelScope.launch {
+            try {
+                _uiState.update {
+                    it.copy(
+                        studioStep = 5,
+                        renderState = RenderUiState.Rendering(
+                            progressPercent = 2,
+                            statusText = "Preparing Burmese-dubbed parts to combine..."
+                        )
+                    )
+                }
+
+                val scenesToRender = ensureSegmentedScenes(sourceUri, state) { splitMsg ->
+                    _uiState.update { current ->
+                        if (current.renderState is RenderUiState.Rendering) {
+                            current.copy(
+                                renderState = RenderUiState.Rendering(
+                                    progressPercent = 2,
+                                    statusText = splitMsg
+                                )
+                            )
+                        } else {
+                            current
+                        }
+                    }
+                }
+                val currentDubbed = _uiState.value.dubbedParts
+                val hasValidDubbedParts = currentDubbed.isNotEmpty() &&
+                    currentDubbed.size == scenesToRender.size &&
+                    currentDubbed.all { File(it.filePath).exists() }
+
+                val partsToCombine = if (hasValidDubbedParts) {
+                    currentDubbed
+                } else {
+                    val freshDubbed = dubAllPartsSuspend(
+                        sourceUri = sourceUri,
+                        scenes = scenesToRender,
+                        progressMode = DubProgressMode.STEP5
+                    ) ?: return@launch
+                    _uiState.update {
+                        it.copy(
+                            dubbedParts = freshDubbed,
+                            dubbingState = DubbingUiState.Completed(freshDubbed.size)
+                        )
+                    }
+                    freshDubbed
+                }
+
+                val baseName = state.videoName.substringBeforeLast('.').ifBlank { "HMA_Movie_Recap" }
+                val combinedFileName = "${baseName}_Burmese_Recap_${System.currentTimeMillis()}.mp4"
+                val combinedOutputFile = File(appContext.cacheDir, "exports/$combinedFileName")
+                val partFiles = partsToCombine.map { File(it.filePath) }
+                val progressFloor = if (hasValidDubbedParts) 5 else 70
+
+                _uiState.update {
+                    it.copy(
+                        renderState = RenderUiState.Rendering(
+                            progressPercent = progressFloor,
+                            statusText = "Combining ${partFiles.size} dubbed part(s) into 1 final MP4..."
+                        )
+                    )
+                }
+
+                val concatResult = VideoStudioEngine.concatenateMp4PartsSuspend(
+                    context = appContext,
+                    partFiles = partFiles,
+                    outputFile = combinedOutputFile,
+                    onProgress = { pct ->
+                        val scaled = progressFloor + ((pct / 100f) * (99 - progressFloor)).toInt()
+                        _uiState.update { current ->
+                            if (current.renderState is RenderUiState.Rendering) {
+                                current.copy(
+                                    renderState = RenderUiState.Rendering(
+                                        progressPercent = scaled.coerceIn(progressFloor, 99),
+                                        statusText = "Combining ${partFiles.size} dubbed part(s) into 1 final MP4 ($pct%)..."
+                                    )
+                                )
+                            } else {
+                                current
+                            }
+                        }
+                    }
+                )
+
+                val finalFile = concatResult.getOrElse { err ->
+                    val msg = err.localizedMessage ?: "Failed combining dubbed MP4 parts"
+                    _uiState.update { it.copy(renderState = RenderUiState.Error(msg)) }
+                    emitToast("Combine failed: $msg")
+                    return@launch
+                }
+
+                val mb = String.format(Locale.US, "%.2f MB", finalFile.length() / (1024.0 * 1024.0))
+                val shareUri = VideoStudioEngine.getShareableFileUri(appContext, finalFile)
+                val totalDurationSec = partsToCombine.sumOf { it.durationSec }.coerceAtLeast(1L)
+
+                renderedPlayer.volume = 1f
+                renderedPlayer.setMediaItem(MediaItem.fromUri(shareUri))
+                renderedPlayer.prepare()
+
+                _uiState.update {
+                    it.copy(
+                        renderState = RenderUiState.Completed(
+                            outputUri = shareUri,
+                            filePath = finalFile.absolutePath,
+                            fileName = combinedFileName,
+                            fileSizeMb = mb,
+                            partsCount = partsToCombine.size,
+                            totalDurationSec = totalDurationSec
+                        ),
+                        isRenderedMuted = false,
+                        activeStep5PreviewPartNum = null,
+                        showRenderCompletedModal = true
+                    )
+                }
+                emitToast("Combined ${partsToCombine.size} Burmese-dubbed parts into 1 final MP4!")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Unexpected error during combine MP4", e)
+                val msg = e.localizedMessage ?: "Unexpected render error"
+                _uiState.update { it.copy(renderState = RenderUiState.Error(msg)) }
+            }
+        }
+    }
+
+    private suspend fun ensureSegmentedScenes(
+        sourceUri: Uri,
+        state: StudioUiState,
+        onStatus: (String) -> Unit = {}
+    ): List<ScenePart> {
+        val alreadySplit = state.scenes.isNotEmpty() &&
+            state.scenes.none { it.sourceSegments.isEmpty() } &&
+            state.scenes.all { !it.splitVideoPath.isNullOrBlank() && File(it.splitVideoPath).exists() }
+        if (alreadySplit) {
+            return state.scenes
+        }
+        onStatus("Scanning ≥3s silent gaps...")
+        val durationMs = state.totalPlaybackMs.takeIf { it > 0L }
+            ?: (state.videoDurationSec.coerceAtLeast(10L) * 1000L)
+        val plan = Media3TransformerPipeline.detectSilenceAndPlan20sSegments(
+            context = appContext,
+            uri = sourceUri,
+            durationMs = durationMs,
+            minSilenceMs = 3000L,
+            chunkMs = DEFAULT_SCENE_CHUNK_SEC * 1000L,
+            onProgress = { pct -> onStatus("Scanning ≥3s silent gaps ($pct%)...") }
+        )
+        val splitDir = File(appContext.cacheDir, "split_parts")
+        val splitResult = Media3TransformerPipeline.splitVideoInto20sSegments(
+            context = appContext,
+            sourceUri = sourceUri,
+            partChunks = plan.partChunks,
+            outputDir = splitDir,
+            onProgress = { pct, cur, tot -> onStatus("Splitting 20s clip $cur/$tot ($pct%)...") }
+        )
+        val splitFiles = splitResult.getOrNull().orEmpty()
+        return plan.partChunks.mapIndexed { idx, segs ->
+            val existing = state.scenes.getOrNull(idx)
+            val startSec = (segs.firstOrNull()?.startMs ?: 0L) / 1000L
+            val endSec = ((segs.lastOrNull()?.endMs ?: ((startSec + 1L) * 1000L)) / 1000L)
+                .coerceAtLeast(startSec + 1L)
+            ScenePart(
+                id = idx + 1,
+                startSec = startSec,
+                endSec = endSec,
+                originalText = existing?.originalText.orEmpty(),
+                burmeseText = existing?.burmeseText.orEmpty(),
+                sourceSegments = segs,
+                splitVideoPath = splitFiles.getOrNull(idx)?.absolutePath,
+                extractedAudioPath = existing?.extractedAudioPath
+            )
+        }.also { updated ->
+            _uiState.update { it.copy(scenes = updated) }
+            val projectKey = sourceUri.toString()
+            _currentProjectKey.value = projectKey
+            segmentRepo.syncProjectSegments(
+                projectKey = projectKey,
+                movieTitle = state.videoName,
+                scenes = updated,
+                resetExistingStatus = true
+            )
+        }
+    }
+
+    private enum class DubProgressMode { STEP4, STEP5 }
+
+    private suspend fun dubAllPartsSuspend(
+        sourceUri: Uri,
+        scenes: List<ScenePart>,
+        progressMode: DubProgressMode
+    ): List<RenderedMp4Part>? {
+        val state = _uiState.value
+        val baseName = state.videoName.substringBeforeLast('.').ifBlank { "HMA_Movie_Recap" }
+        val totalParts = scenes.size.coerceAtLeast(1)
+        val dubbedList = mutableListOf<RenderedMp4Part>()
+        val timestamp = System.currentTimeMillis()
+        val exportsDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
+        exportsDir.listFiles()?.forEach { old ->
+            if (old.isFile && (old.name.endsWith(".wav") || old.name.contains("_Dubbed_") || old.name.startsWith("concat_stage"))) {
+                old.delete()
+            }
+        }
+
+        // Ensure original audio clips exist if Auto-Ducking / Original BGM bed is enabled
+        val workingScenes = if (state.audioMixSettings.originalBgmPercent > 0 &&
+            scenes.any { it.extractedAudioPath.isNullOrBlank() || !File(it.extractedAudioPath).exists() }
+        ) {
+            if (progressMode == DubProgressMode.STEP5) {
+                _uiState.update {
+                    it.copy(renderState = RenderUiState.Rendering(2, "Extracting movie BGM/SFX tracks for Auto-Ducking mix..."))
+                }
+            } else {
+                _uiState.update {
+                    it.copy(dubbingState = DubbingUiState.Dubbing(2, "Extracting movie BGM/SFX tracks for Auto-Ducking mix..."))
+                }
+            }
+            val bgmDir = File(appContext.cacheDir, "extracted_audio")
+            SegmentAudioPrepService.ensureAudioForPerPartDubbing(
+                context = appContext,
+                sourceUri = sourceUri,
+                scenes = scenes,
+                outputDir = bgmDir
+            ).also { updated ->
+                _uiState.update { it.copy(scenes = updated) }
+            }
+        } else {
+            scenes
+        }
+
+        val projectKey = sourceUri.toString()
+        _currentProjectKey.value = projectKey
+        var notifiedFallback = false
+        var lastDubProgressPct = -1
+        for ((index, part) in workingScenes.withIndex()) {
+            val partNum = index + 1
+            val script = part.burmeseText.ifBlank { part.originalText }.trim()
+            val segments = part.sourceSegments.ifEmpty {
+                listOf(TimeRangeMs(part.startSec * 1000L, part.endSec * 1000L))
+            }
+            val partTotalMs = segments.sumOf { it.durationMs }.coerceAtLeast(1000L)
+
+            segmentRepo.updateSegmentStatus(
+                projectKey = projectKey,
+                partNumber = partNum,
+                status = SegmentProcessingStatus.DUBBING,
+                progressPercent = 10,
+                stageMessage = "Synthesizing Burmese voiceover..."
+            )
+            lastDubProgressPct = 10
+
+            if (progressMode == DubProgressMode.STEP5) {
+                val pct = ((index.toFloat() / totalParts) * 68f).toInt().coerceIn(3, 68)
+                _uiState.update {
+                    it.copy(
+                        renderState = RenderUiState.Rendering(
+                            progressPercent = pct,
+                            statusText = "Synthesizing & mastering Burmese audio for Part $partNum/$totalParts..."
+                        )
+                    )
+                }
+            } else {
+                val pct = ((index.toFloat() / totalParts) * 100f).toInt().coerceIn(2, 95)
+                _uiState.update {
+                    it.copy(
+                        dubbingState = DubbingUiState.Dubbing(
+                            progressPercent = pct,
+                            statusText = "Synthesizing & mastering Burmese audio for Part $partNum/$totalParts..."
+                        )
+                    )
+                }
+            }
+
+            val rawWavTarget = File(appContext.cacheDir, "exports/narration_p${partNum}_$timestamp.wav")
+            rawWavTarget.parentFile?.mkdirs()
+            val synthRes = if (script.isNotEmpty()) {
+                voiceoverManager.synthesizeToWavDetailed(
+                    text = script,
+                    persona = state.selectedVoice,
+                    rate = state.voiceRate,
+                    outputFile = rawWavTarget
+                )
+            } else {
+                null
+            }
+            if (synthRes != null && !synthRes.usedGeminiAi && synthRes.file != null && !notifiedFallback) {
+                notifiedFallback = true
+                emitToast("Gemini AI voice unavailable (${synthRes.failureReason ?: "Offline"}); using Device TTS fallback")
+            }
+            val synthesizedWav = synthRes?.file
+
+            val origAudioFile = part.extractedAudioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 44L }
+            val masteredWavTarget = File(appContext.cacheDir, "exports/master_p${partNum}_$timestamp.wav")
+            val syncedAudioWav = voiceoverManager.masterPartAudioWav(
+                narrationWavFile = synthesizedWav,
+                originalAudioWavFile = origAudioFile,
+                targetDurationMs = partTotalMs,
+                mixSettings = state.audioMixSettings,
+                outputFile = masteredWavTarget
+            )
+
+            val outFileName = "${baseName}_Part${partNum}_Dubbed_${timestamp}.mp4"
+            val outputFile = File(appContext.cacheDir, "exports/$outFileName")
+            val preSplitFile = part.splitVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+            val renderSourceUri = if (preSplitFile != null) Uri.fromFile(preSplitFile) else sourceUri
+            val renderSegments = if (preSplitFile != null) emptyList() else segments
+
+            val renderResult = VideoStudioEngine.renderMp4PartSuspend(
+                context = appContext,
+                sourceUri = renderSourceUri,
+                segments = renderSegments,
+                aspectPreset = state.aspectPreset,
+                fitMode = state.screenFitMode,
+                blurConfig = state.blurConfig,
+                narrationWavFile = syncedAudioWav,
+                outputFile = outputFile,
+                targetDurationMs = partTotalMs,
+                onProgress = { partPct ->
+                    if (partPct >= lastDubProgressPct + 20) {
+                        lastDubProgressPct = partPct
+                        viewModelScope.launch {
+                            segmentRepo.updateSegmentStatus(
+                                projectKey = projectKey,
+                                partNumber = partNum,
+                                status = SegmentProcessingStatus.DUBBING,
+                                progressPercent = partPct,
+                                stageMessage = "Rendering dubbed MP4 ($partPct%)..."
+                            )
+                        }
+                    }
+                    if (progressMode == DubProgressMode.STEP5) {
+                        val overall = (((index + partPct / 100f) / totalParts) * 68f).toInt().coerceIn(3, 68)
+                        _uiState.update { current ->
+                            if (current.renderState is RenderUiState.Rendering) {
+                                current.copy(
+                                    perPartRenderPercent = current.perPartRenderPercent + (partNum to partPct),
+                                    renderState = RenderUiState.Rendering(
+                                        progressPercent = overall,
+                                        statusText = "Rendering Chunk $partNum/$totalParts ($partPct%)..."
+                                    )
+                                )
+                            } else {
+                                current
+                            }
+                        }
+                    } else {
+                        val overall = (((index + partPct / 100f) / totalParts) * 100f).toInt().coerceIn(3, 99)
+                        _uiState.update { current ->
+                            if (current.dubbingState is DubbingUiState.Dubbing) {
+                                current.copy(
+                                    perPartRenderPercent = current.perPartRenderPercent + (partNum to partPct),
+                                    dubbingState = DubbingUiState.Dubbing(
+                                        progressPercent = overall,
+                                        statusText = "Synthesizing Audio ($partNum/$totalParts)... Please Wait"
+                                    )
+                                )
+                            } else {
+                                current
+                            }
+                        }
+                    }
+                }
+            )
+
+            val file = renderResult.getOrElse { err ->
+                rawWavTarget.delete()
+                masteredWavTarget.delete()
+                val msg = err.localizedMessage ?: "Failed dubbing Part $partNum"
+                segmentRepo.updateSegmentStatus(
+                    projectKey = projectKey,
+                    partNumber = partNum,
+                    status = SegmentProcessingStatus.FAILED,
+                    progressPercent = 0,
+                    stageMessage = msg
+                )
+                if (progressMode == DubProgressMode.STEP5) {
+                    _uiState.update { it.copy(renderState = RenderUiState.Error(msg)) }
+                } else {
+                    _uiState.update { it.copy(dubbingState = DubbingUiState.Error(msg)) }
+                }
+                emitToast("Dubbing failed on Part $partNum: $msg")
+                return null
+            }
+
+            rawWavTarget.delete()
+            masteredWavTarget.delete()
+
+            val mb = String.format(Locale.US, "%.2f MB", file.length() / (1024.0 * 1024.0))
+            segmentRepo.updateSegmentStatus(
+                projectKey = projectKey,
+                partNumber = partNum,
+                status = SegmentProcessingStatus.COMPLETED,
+                progressPercent = 100,
+                stageMessage = "Dubbed MP4 ready ($mb)"
+            )
+            val shareUri = VideoStudioEngine.getShareableFileUri(appContext, file)
+            val activeDurationSec = (partTotalMs / 1000L).coerceAtLeast(1L)
+
+            val renderedPart = RenderedMp4Part(
+                partNumber = partNum,
+                durationSec = activeDurationSec,
+                timeRangeLabel = "${part.startFormatted}-${part.endFormatted}",
+                narrationText = script.ifBlank { "Part #$partNum" },
+                outputUri = shareUri,
+                filePath = file.absolutePath,
+                fileName = outFileName,
+                fileSizeMb = mb
+            )
+            dubbedList.add(renderedPart)
+            _uiState.update { current ->
+                current.copy(
+                    dubbedParts = dubbedList.toList(),
+                    perPartRenderPercent = current.perPartRenderPercent + (partNum to 100)
+                )
+            }
+        }
+        return dubbedList
+    }
+
+    fun shareCombinedMp4(onShareUri: (Uri, String) -> Unit) {
+        val completed = _uiState.value.renderState as? RenderUiState.Completed
+        if (completed == null) {
+            emitToast("Assemble the final MP4 first")
+            return
+        }
+        onShareUri(completed.outputUri, completed.fileName)
+    }
+
+    fun saveCombinedMp4ToMovies() {
+        val completed = _uiState.value.renderState as? RenderUiState.Completed
+        if (completed == null) {
+            emitToast("Combine dubbed parts into MP4 first")
+            return
+        }
+        viewModelScope.launch {
+            val result = VideoStudioEngine.saveMp4ToMovies(
+                context = appContext,
+                sourceFile = File(completed.filePath),
+                displayName = completed.fileName
+            )
+            result.onSuccess { savedUri ->
+                _uiState.update { it.copy(lastSavedMoviesUri = savedUri.toString()) }
+                emitToast("Saved combined MP4 to Movies/HMA Movie Recap/${completed.fileName}")
+            }.onFailure { err ->
+                emitToast("Save failed: ${err.localizedMessage ?: "Error"}")
+            }
+        }
+    }
+
+    fun saveCurrentProjectToHistory() {
+        val state = _uiState.value
+        val completed = state.renderState as? RenderUiState.Completed
+        val baseName = state.videoName.substringBeforeLast('.').ifBlank { "Movie_Recap" }
+        val title = completed?.fileName ?: "${baseName}_Burmese_Recap.mp4"
+        val dateStr = SimpleDateFormat("MMM dd, yyyy • hh:mm a", Locale.getDefault()).format(Date())
+        val srt = VideoStudioEngine.buildSrtContent(state.scenes)
+        val uriString = state.lastSavedMoviesUri.ifBlank { completed?.outputUri?.toString().orEmpty() }
+
+        viewModelScope.launch {
+            historyRepo.saveExport(
+                ExportHistoryEntity(
+                    title = title,
+                    aspectLabel = state.aspectPreset.label,
+                    voiceLabel = state.selectedVoice.label,
+                    partsCount = completed?.partsCount ?: state.scenes.size,
+                    fileSizeLabel = completed?.fileSizeMb ?: "Preset",
+                    outputUriString = uriString,
+                    srtContent = srt,
+                    createdAtFormatted = dateStr
+                )
+            )
+            emitToast("Saved project to History")
+            switchTab(AppTab.HISTORY)
+        }
+    }
+
+    fun exportSrtAndShare(onShareUri: (Uri, String) -> Unit) {
+        val state = _uiState.value
+        val baseName = state.videoName.substringBeforeLast('.').ifBlank { "HMA_Movie_Recap" }
+        val fileName = "${baseName}_subtitles.srt"
+        val srtContent = VideoStudioEngine.buildSrtContent(state.scenes)
+        viewModelScope.launch {
+            val result = VideoStudioEngine.createShareableSrtUri(appContext, fileName, srtContent)
+            result.onSuccess { uri ->
+                onShareUri(uri, fileName)
+            }.onFailure { err ->
+                emitToast("SRT export failed: ${err.localizedMessage}")
+            }
+        }
+    }
+
+    fun shareHistorySrt(item: ExportHistoryEntity, onShareUri: (Uri, String) -> Unit) {
+        val safeTitle = item.title.substringBeforeLast('.').ifBlank { "recap" }
+        val fileName = "${safeTitle}.srt"
+        viewModelScope.launch {
+            val result = VideoStudioEngine.createShareableSrtUri(appContext, fileName, item.srtContent)
+            result.onSuccess { uri ->
+                onShareUri(uri, fileName)
+            }.onFailure { err ->
+                emitToast("Unable to share SRT: ${err.localizedMessage}")
+            }
+        }
+    }
+
+    fun deleteHistoryItem(id: Long) {
+        viewModelScope.launch {
+            historyRepo.deleteExport(id)
+            emitToast("Deleted from History")
+        }
+    }
+
+    fun clearAllHistory() {
+        viewModelScope.launch {
+            historyRepo.clearAllExports()
+            emitToast("History cleared")
+        }
+    }
+
+    fun updateGithubRepoSlug(rawInput: String) {
+        _uiState.update { it.copy(githubRepoSlug = rawInput, updateState = AppUpdateUiState.Idle) }
+    }
+
+    fun checkForAppUpdate() {
+        val cleanSlug = sanitizeGithubRepoSlug(_uiState.value.githubRepoSlug)
+        if (cleanSlug == null) {
+            _uiState.update {
+                it.copy(updateState = AppUpdateUiState.Error("Enter GitHub repository as owner/repo (e.g. username/hma-movie-recap)"))
+            }
+            return
+        }
+
+        _uiState.update { it.copy(githubRepoSlug = cleanSlug, updateState = AppUpdateUiState.Checking) }
+        viewModelScope.launch {
+            prefsRepo.setGithubRepo(cleanSlug)
+            val result = withContext(Dispatchers.IO) {
+                fetchLatestGithubRelease(cleanSlug)
+            }
+            _uiState.update { it.copy(updateState = result) }
+        }
+    }
+
+    private fun sanitizeGithubRepoSlug(raw: String): String? {
+        val trimmed = raw.trim()
+            .removePrefix("https://github.com/")
+            .removePrefix("http://github.com/")
+            .removePrefix("github.com/")
+            .removeSuffix(".git")
+            .trim('/')
+        val parts = trimmed.split('/').filter { it.isNotBlank() }
+        return if (parts.size >= 2) "${parts[0]}/${parts[1]}" else null
+    }
+
+    private fun fetchLatestGithubRelease(repoSlug: String): AppUpdateUiState {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("https://api.github.com/repos/$repoSlug/releases/latest")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 10_000
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "HMA-Movie-Recap-Android/${BuildConfig.VERSION_NAME}")
+            }
+            val code = conn.responseCode
+            if (code == 404) {
+                return AppUpdateUiState.Error("No published GitHub Release found yet for $repoSlug. Push a v1.0.1 tag or run the release workflow on GitHub.")
+            }
+            if (code !in 200..299) {
+                return AppUpdateUiState.Error("GitHub returned HTTP $code while checking $repoSlug")
+            }
+
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(body)
+            val tagName = json.optString("tag_name").trim()
+            val htmlUrl = json.optString("html_url").ifBlank { "https://github.com/$repoSlug/releases/latest" }
+            val notes = json.optString("body").trim()
+            val remoteVersion = tagName.removePrefix("v").removePrefix("V").trim()
+            val currentVersion = BuildConfig.VERSION_NAME
+
+            if (remoteVersion.isNotBlank() && isNewerVersion(remoteVersion, currentVersion)) {
+                AppUpdateUiState.UpdateAvailable(
+                    currentVersion = currentVersion,
+                    latestVersion = tagName.ifBlank { remoteVersion },
+                    releaseNotes = notes,
+                    releaseUrl = htmlUrl
+                )
+            } else {
+                AppUpdateUiState.UpToDate(
+                    currentVersion = currentVersion,
+                    latestTag = tagName.ifBlank { currentVersion },
+                    releaseUrl = htmlUrl
+                )
+            }
+        } catch (e: Exception) {
+            AppUpdateUiState.Error("Unable to check GitHub updates: ${e.localizedMessage ?: "Network error"}")
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun isNewerVersion(remote: String, current: String): Boolean {
+        val remoteNums = remote.substringBefore('-').split('.').mapNotNull { it.toIntOrNull() }
+        val currentNums = current.substringBefore('-').split('.').mapNotNull { it.toIntOrNull() }
+        val maxLen = maxOf(remoteNums.size, currentNums.size)
+        for (i in 0 until maxLen) {
+            val r = remoteNums.getOrElse(i) { 0 }
+            val c = currentNums.getOrElse(i) { 0 }
+            if (r > c) return true
+            if (r < c) return false
+        }
+        return false
+    }
+
+    fun emitToast(message: String) {
+        _toastEvents.tryEmit(message)
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        activeRenderJob?.cancel()
+        previewPlayer.release()
+        splitPreviewPlayer.release()
+        dubbedPreviewPlayer.release()
+        renderedPlayer.release()
+        voiceoverManager.release()
+    }
+
+    companion object {
+        fun buildTranslationPromptPayload(
+            scenes: List<ScenePart>,
+            sourceLanguage: SourceAudioLanguage = SourceAudioLanguage.AUTO
+        ): String {
+            val header = buildString {
+                appendLine("[INSTRUCTION FOR AI TRANSLATOR / GEMINI / CHATGPT]")
+                appendLine("Please translate each of the following ${scenes.size} movie recap dialogue parts (${sourceLanguage.promptHint}) into natural, smooth, engaging Burmese (မြန်မာ) suitable for voiceover dubbing.")
+                appendLine("Keep the EXACT [Part N • MM:SS - MM:SS] header markers before each part so the app can auto-split and sync 1-to-1.")
+                appendLine()
+            }
+            val body = scenes.mapIndexed { idx, part ->
+                val text = part.originalText.ifBlank { part.burmeseText }.ifBlank { "Scene dialogue" }.trim()
+                "[Part ${idx + 1} • ${part.startFormatted} - ${part.endFormatted}]\n$text"
+            }.joinToString("\n\n")
+            return header + body
+        }
+
+        fun parseBulkTranslationPayload(
+            rawText: String,
+            existingScenes: List<ScenePart>,
+            chunkSec: Long = 20L
+        ): Pair<List<ScenePart>, Int> {
+            val trimmed = rawText.trim()
+            if (trimmed.isEmpty()) return existingScenes to 0
+
+            val regex = Regex("""\[Part\s*(\d+)[^\]]*\]\s*([\s\S]*?)(?=\[Part\s*\d+|$)""", RegexOption.IGNORE_CASE)
+            val matches = regex.findAll(trimmed).toList()
+            val updated = existingScenes.toMutableList()
+            var matchedCount = 0
+
+            if (matches.isNotEmpty()) {
+                matches.forEachIndexed { idx, match ->
+                    val partNum = match.groupValues[1].toIntOrNull() ?: (idx + 1)
+                    val content = match.groupValues[2]
+                        .trim()
+                        .removePrefix("**")
+                        .removePrefix(":")
+                        .removeSuffix("---")
+                        .removeSuffix("**")
+                        .trim()
+                    if (content.isNotEmpty()) {
+                        while (updated.size < partNum) {
+                            val nextId = updated.size + 1
+                            updated.add(
+                                ScenePart(
+                                    id = nextId,
+                                    startSec = (nextId - 1) * chunkSec,
+                                    endSec = nextId * chunkSec
+                                )
+                            )
+                        }
+                        updated[partNum - 1] = updated[partNum - 1].copy(burmeseText = content)
+                        matchedCount++
+                    }
+                }
+            } else {
+                val lines = trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                lines.forEachIndexed { idx, line ->
+                    while (updated.size <= idx) {
+                        val nextId = updated.size + 1
+                        updated.add(
+                            ScenePart(
+                                id = nextId,
+                                startSec = (nextId - 1) * chunkSec,
+                                endSec = nextId * chunkSec
+                            )
+                        )
+                    }
+                    updated[idx] = updated[idx].copy(burmeseText = line)
+                    matchedCount++
+                }
+            }
+            return updated to matchedCount
+        }
+    }
+}
