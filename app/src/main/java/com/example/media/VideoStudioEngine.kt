@@ -68,8 +68,7 @@ data class VideoMetadataInfo(
 data class SilenceCutPlan(
     val partChunks: List<List<TimeRangeMs>>,
     val removedSilenceCount: Int,
-    val removedSilenceSec: Long,
-    val totalActiveSec: Long
+    val removedSilenceSec: Long
 )
 
 object VideoStudioEngine {
@@ -369,12 +368,10 @@ object VideoStudioEngine {
         }
 
         val partChunks = splitRangesInto20sChunks(activeRanges, chunkMs)
-        val totalActiveMs = activeRanges.sumOf { it.durationMs }
         SilenceCutPlan(
             partChunks = partChunks,
             removedSilenceCount = removedSilenceCount,
-            removedSilenceSec = (removedSilenceMs / 1000L).coerceAtLeast(0L),
-            totalActiveSec = (totalActiveMs / 1000L).coerceAtLeast(1L)
+            removedSilenceSec = (removedSilenceMs / 1000L).coerceAtLeast(0L)
         )
     }
 

@@ -7,7 +7,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -319,14 +318,16 @@ fun StudioStep3Screen(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = runningState?.statusText ?: labels.btnExtractTranslateDesc,
-                        fontSize = 11.sp,
-                        color = if (isProcessing) Color(0xFFFDA4AF) else StudioCyanLight,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (runningState != null) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = runningState.statusText,
+                            fontSize = 11.sp,
+                            color = Color(0xFFFDA4AF),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -604,12 +605,15 @@ fun StudioStep3Screen(
                                         }
                                     }
 
-                                    Row(
+                                    Column(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
                                             Surface(
                                                 onClick = { if (hasAudio) onPlayOriginalAudio(part) },
                                                 enabled = hasAudio,
@@ -667,24 +671,31 @@ fun StudioStep3Screen(
                                             shape = RoundedCornerShape(8.dp),
                                             color = StudioCyan.copy(alpha = 0.14f),
                                             border = BorderStroke(1.dp, StudioCyanLight.copy(alpha = 0.35f)),
-                                            modifier = Modifier.heightIn(min = 48.dp)
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 48.dp)
+                                                .testTag("edit_part_button_${part.id}")
                                         ) {
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.Center,
                                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Filled.Edit,
-                                                    contentDescription = null,
+                                                    contentDescription = "Edit Part #${part.id}",
                                                     tint = StudioCyanLight,
                                                     modifier = Modifier.size(14.dp)
                                                 )
-                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Spacer(modifier = Modifier.width(5.dp))
                                                 Text(
-                                                    text = "Edit",
+                                                    text = "Edit Script",
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.Bold,
-                                                    color = StudioCyanLight
+                                                    color = StudioCyanLight,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                             }
                                         }

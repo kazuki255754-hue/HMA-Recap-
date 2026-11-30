@@ -30,8 +30,7 @@ data class PreparedSegmentAudio(
     val fileSizeBytes: Long,
     val rmsEnergy: Double,
     val hasSpeechSignal: Boolean,
-    val geminiMimeType: String = "audio/wav",
-    val extractedFromSplitMp4: Boolean = true
+    val geminiMimeType: String = "audio/wav"
 ) {
     val isGeminiInlineEligible: Boolean
         get() = wavFile.exists() && fileSizeBytes in 45L..MAX_INLINE_AUDIO_BYTES
@@ -40,8 +39,7 @@ data class PreparedSegmentAudio(
 data class AudioPrepBatchResult(
     val preparedByPartIndex: Map<Int, PreparedSegmentAudio>,
     val updatedScenes: List<ScenePart>,
-    val extractedFilesByPartIndex: Map<Int, File>,
-    val audibleSpeechCount: Int
+    val extractedFilesByPartIndex: Map<Int, File>
 )
 
 /**
@@ -64,8 +62,7 @@ object SegmentAudioPrepService {
             return@withContext AudioPrepBatchResult(
                 preparedByPartIndex = emptyMap(),
                 updatedScenes = emptyList(),
-                extractedFilesByPartIndex = emptyMap(),
-                audibleSpeechCount = 0
+                extractedFilesByPartIndex = emptyMap()
             )
         }
 
@@ -83,7 +80,6 @@ object SegmentAudioPrepService {
         }
 
         val rawExtractedFiles = mutableMapOf<Int, File>()
-        val extractedFromSplitMap = mutableMapOf<Int, Boolean>()
 
         if (splitFilesByIndex.isNotEmpty()) {
             val splitResult = VideoStudioEngine.extractAudioFromSplitPartsWav(
@@ -97,7 +93,6 @@ object SegmentAudioPrepService {
             )
             splitResult.forEach { (idx, file) ->
                 rawExtractedFiles[idx] = file
-                extractedFromSplitMap[idx] = true
             }
         }
 
@@ -126,14 +121,12 @@ object SegmentAudioPrepService {
                 val f = fallbackResult[idx]
                 if (f != null && f.exists()) {
                     rawExtractedFiles[idx] = f
-                    extractedFromSplitMap[idx] = false
                 }
             }
         }
 
         val preparedMap = mutableMapOf<Int, PreparedSegmentAudio>()
         val fileMap = mutableMapOf<Int, File>()
-        var speechCount = 0
 
         val totalToPrep = scenes.size.coerceAtLeast(1)
         scenes.forEachIndexed { idx, part ->
@@ -147,12 +140,10 @@ object SegmentAudioPrepService {
                     durationMs = stats.durationMs.coerceAtLeast(part.durationSec * 1000L),
                     fileSizeBytes = wavFile.length(),
                     rmsEnergy = stats.rmsEnergy,
-                    hasSpeechSignal = stats.hasSpeechSignal,
-                    extractedFromSplitMp4 = extractedFromSplitMap[idx] ?: false
+                    hasSpeechSignal = stats.hasSpeechSignal
                 )
                 preparedMap[idx] = prepared
                 fileMap[idx] = wavFile
-                if (prepared.hasSpeechSignal) speechCount++
             }
             val prepPct = 85 + (((idx + 1).toFloat() / totalToPrep.toFloat()) * 15f).toInt()
             onProgress(prepPct.coerceIn(85, 100), "Preparing audio track ${idx + 1}/$totalToPrep for Gemini AI & Dubbing...")
@@ -166,8 +157,7 @@ object SegmentAudioPrepService {
         AudioPrepBatchResult(
             preparedByPartIndex = preparedMap,
             updatedScenes = updatedScenes,
-            extractedFilesByPartIndex = fileMap,
-            audibleSpeechCount = speechCount
+            extractedFilesByPartIndex = fileMap
         )
     }
 

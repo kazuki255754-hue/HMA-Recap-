@@ -277,13 +277,6 @@ class VoiceoverManager(context: Context) {
      * with the selected studio voice (`Puck`, `Charon`, `Fenrir`, `Kore`, `Aoede`, `Leda`),
      * falling back cleanly to on-device Android TTS if offline or unavailable.
      */
-    suspend fun synthesizeToWav(
-        text: String,
-        persona: VoicePersona,
-        rate: Float,
-        outputFile: File
-    ): File? = synthesizeToWavDetailed(text, persona, rate, outputFile).file
-
     suspend fun synthesizeToWavDetailed(
         text: String,
         persona: VoicePersona,

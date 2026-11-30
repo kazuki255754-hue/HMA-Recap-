@@ -76,7 +76,6 @@ data class BlurMaskConfig(
     } else {
         ((86f + widthPercent * 0.3f) / 100f).coerceIn(0.30f, 1.0f)
     }
-    fun blurRadiusDp(): Float = (14f + strengthPercent * 0.24f).coerceAtLeast(2f)
 }
 
 data class AudioMixSettings(

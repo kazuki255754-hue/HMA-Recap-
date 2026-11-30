@@ -22,11 +22,6 @@ val StudioBodyFontFamily = FontFamily(
     Font(R.font.plus_jakarta_sans, FontWeight.Bold)
 )
 
-val MyanmarFontFamily = FontFamily(
-    Font(R.font.padauk, FontWeight.Normal),
-    Font(R.font.padauk, FontWeight.Bold)
-)
-
 val StudioTypography = Typography(
     displaySmall = TextStyle(
         fontFamily = OutfitFontFamily,

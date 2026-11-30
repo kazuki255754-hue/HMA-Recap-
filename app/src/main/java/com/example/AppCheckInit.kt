@@ -35,7 +35,7 @@ fun ensureFirebaseInitialized(context: Context): FirebaseApp? {
     // 1. Standard google-services resource initialization
     FirebaseApp.initializeApp(appContext)?.let { return it }
 
-    // 2. Fallback: explicitly resolve generated google-services string resources by package
+    // 2. Fallback: explicitly resolve generated google-services string resources
     val appId = readResourceString(appContext, "google_app_id")
     val apiKey = readResourceString(appContext, "google_api_key")
     if (!appId.isNullOrEmpty() && !apiKey.isNullOrEmpty()) {
@@ -45,10 +45,20 @@ fun ensureFirebaseInitialized(context: Context): FirebaseApp? {
         readResourceString(appContext, "project_id")?.let { builder.setProjectId(it) }
         readResourceString(appContext, "gcm_defaultSenderId")?.let { builder.setGcmSenderId(it) }
         readResourceString(appContext, "google_storage_bucket")?.let { builder.setStorageBucket(it) }
-        return FirebaseApp.initializeApp(appContext, builder.build())
+        return runCatching {
+            FirebaseApp.initializeApp(appContext, builder.build())
+        }.getOrElse { err ->
+            Log.e(TAG, "FirebaseApp.initializeApp with resolved options failed.", err)
+            null
+        }
     }
 
-    Log.e(TAG, "Unable to initialize FirebaseApp: google_app_id or google_api_key missing.")
+    Log.e(
+        TAG,
+        "Unable to initialize FirebaseApp (pkg=${appContext.packageName}): " +
+            "google_app_id=${!appId.isNullOrEmpty()}, google_api_key=${!apiKey.isNullOrEmpty()}. " +
+            "Verify app/google-services.json was present during Gradle build."
+    )
     return null
 }
 

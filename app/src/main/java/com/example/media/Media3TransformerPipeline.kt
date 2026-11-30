@@ -210,12 +210,10 @@ class SilenceDetectionAudioProcessor(
         }
 
         val partChunks = splitRangesInto20sChunks(activeRanges, chunkMs)
-        val totalActiveMs = activeRanges.sumOf { it.durationMs }
         return SilenceCutPlan(
             partChunks = partChunks,
             removedSilenceCount = removedSilenceCount,
-            removedSilenceSec = (removedSilenceMs / 1000L).coerceAtLeast(0L),
-            totalActiveSec = (totalActiveMs / 1000L).coerceAtLeast(1L)
+            removedSilenceSec = (removedSilenceMs / 1000L).coerceAtLeast(0L)
         )
     }
 
@@ -289,8 +287,7 @@ object Media3TransformerPipeline {
             return SilenceCutPlan(
                 partChunks = fallbackChunks,
                 removedSilenceCount = 0,
-                removedSilenceSec = 0L,
-                totalActiveSec = (safeTotalMs / 1000L).coerceAtLeast(1L)
+                removedSilenceSec = 0L
             )
         }
 

@@ -12,9 +12,6 @@ interface MovieSegmentDao {
     @Query("SELECT * FROM movie_segments WHERE projectKey = :projectKey ORDER BY partNumber ASC")
     fun observeSegmentsForProject(projectKey: String): Flow<List<MovieSegmentEntity>>
 
-    @Query("SELECT * FROM movie_segments ORDER BY updatedAt DESC")
-    fun observeAllSegments(): Flow<List<MovieSegmentEntity>>
-
     @Query(
         "SELECT status, COUNT(*) AS count FROM movie_segments " +
             "WHERE projectKey = :projectKey GROUP BY status"
@@ -23,9 +20,6 @@ interface MovieSegmentDao {
 
     @Query("SELECT COUNT(*) FROM movie_segments WHERE projectKey = :projectKey")
     fun observeTotalCount(projectKey: String): Flow<Int>
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(segment: MovieSegmentEntity): Long
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(segments: List<MovieSegmentEntity>)
@@ -60,7 +54,4 @@ interface MovieSegmentDao {
 
     @Query("DELETE FROM movie_segments WHERE projectKey = :projectKey")
     suspend fun clearProjectSegments(projectKey: String)
-
-    @Query("DELETE FROM movie_segments")
-    suspend fun clearAll()
 }
