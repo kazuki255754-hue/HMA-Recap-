@@ -2,6 +2,7 @@ package com.example.data.ai
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.util.Base64
 import android.util.Log
 import com.example.ensureFirebaseInitialized
 import com.example.media.PreparedSegmentAudio
@@ -14,15 +15,21 @@ import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAG = "RecapAiRepository"
@@ -36,6 +43,13 @@ data class GeneratedSceneScript(
 class RecapAiRepository(context: Context) {
 
     private val appContext = context.applicationContext ?: context
+
+    @Volatile
+    private var customApiKey: String = ""
+
+    fun setCustomApiKey(apiKey: String) {
+        customApiKey = apiKey.trim()
+    }
 
     private val recapSchema = Schema.obj(
         properties = mapOf(
@@ -70,11 +84,14 @@ class RecapAiRepository(context: Context) {
         videoTitle: String,
         scenes: List<ScenePart>,
         sampledFrames: List<Bitmap>,
-        onBatchCompleted: (batchScripts: List<GeneratedSceneScript>, summarySoFar: String, progressPct: Int) -> Unit = { _, _, _ -> }
+        onBatchCompleted: (batchScripts: List<GeneratedSceneScript>, progressPct: Int) -> Unit = { _, _ -> }
     ): Result<Pair<String, List<GeneratedSceneScript>>> {
         return try {
-            ensureFirebaseInitialized(appContext)
-                ?: return Result.failure(IllegalStateException("Firebase initialization failed. Check google-services.json configuration."))
+            val activeKey = customApiKey.trim()
+            if (activeKey.isEmpty()) {
+                ensureFirebaseInitialized(appContext)
+                    ?: return Result.failure(IllegalStateException("Firebase unavailable. Enter your Gemini API Key in the About tab."))
+            }
             val allParsed = mutableListOf<GeneratedSceneScript>()
             val batches = scenes.chunked(15)
             var rollingSummary = ""
@@ -86,7 +103,7 @@ class RecapAiRepository(context: Context) {
                     "[Part ${part.id} | ${part.startFormatted}-${part.endFormatted}] ${text.ifEmpty { "(Continue story smoothly from movie timeline)" }}"
                 }
 
-                // Pick up to 2 representative keyframes aligned to this batch's position in the movie
+                // Pick up to 3 representative keyframes aligned to this batch's position in the movie
                 val batchFrames = if (sampledFrames.isNotEmpty()) {
                     val totalBatches = batches.size.coerceAtLeast(1)
                     val startFrame = ((batchIdx.toFloat() / totalBatches) * sampledFrames.size).toInt()
@@ -117,21 +134,34 @@ class RecapAiRepository(context: Context) {
                     appendLine(sceneInputBlock)
                 }
 
-                val response = withTimeout(90_000L) {
-                    if (batchFrames.isNotEmpty()) {
-                        structuredModel.generateContent(
-                            content {
-                                batchFrames.forEach { frame -> image(frame) }
-                                text(promptText)
+                val rawJson = withTimeout(90_000L) {
+                    if (activeKey.isNotEmpty()) {
+                        val partsJson = JSONArray().apply {
+                            batchFrames.forEach { frame ->
+                                put(bitmapToInlinePart(frame))
                             }
+                            put(JSONObject().put("text", promptText))
+                        }
+                        callGeminiRestJson(
+                            apiKey = activeKey,
+                            partsArray = partsJson,
+                            schemaJson = buildRecapRestSchema()
                         )
                     } else {
-                        structuredModel.generateContent(promptText)
+                        val response = if (batchFrames.isNotEmpty()) {
+                            structuredModel.generateContent(
+                                content {
+                                    batchFrames.forEach { frame -> image(frame) }
+                                    text(promptText)
+                                }
+                            )
+                        } else {
+                            structuredModel.generateContent(promptText)
+                        }
+                        response.text?.trim()
+                            ?: throw IllegalStateException("Gemini returned an empty response on batch ${batchIdx + 1}.")
                     }
                 }
-
-                val rawJson = response.text?.trim()
-                    ?: return Result.failure(IllegalStateException("Gemini returned an empty response on batch ${batchIdx + 1}."))
 
                 val json = JSONObject(rawJson)
                 val batchSummary = json.optString("storySummary", "")
@@ -158,7 +188,7 @@ class RecapAiRepository(context: Context) {
                 }
 
                 val pct = (((batchIdx + 1).toFloat() / batches.size.coerceAtLeast(1)) * 100f).toInt().coerceIn(5, 100)
-                onBatchCompleted(batchParsed, rollingSummary, pct)
+                onBatchCompleted(batchParsed, pct)
             }
 
             Result.success(rollingSummary to allParsed)
@@ -173,33 +203,32 @@ class RecapAiRepository(context: Context) {
         }
     }
 
-    private val audioTranslationSchema = Schema.obj(
+    private val audioTranscriptionSchema = Schema.obj(
         properties = mapOf(
             "parts" to Schema.array(
                 items = Schema.obj(
                     properties = mapOf(
                         "partNumber" to Schema.integer(description = "1-based part number matching the input clip"),
-                        "originalSummary" to Schema.string(description = "Exact transcription or concise summary of original spoken dialogue/audio heard in the clip"),
-                        "burmeseNarration" to Schema.string(description = "Natural, accurate Burmese translation/adaptation for voiceover")
+                        "originalText" to Schema.string(description = "Verbatim transcription of original spoken dialogue/audio heard in the 20s clip in its original language")
                     )
                 ),
-                description = "Transcribed original audio and Burmese translation per 20s part"
+                description = "Transcribed original spoken text per 20s part"
             )
         )
     )
 
-    private val audioTranslationModel by lazy {
+    private val audioTranscriptionModel by lazy {
         ensureFirebaseInitialized(appContext)
         Firebase.ai.generativeModel(
             modelName = "gemini-3.8-flash",
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
-                responseSchema = audioTranslationSchema
+                responseSchema = audioTranscriptionSchema
             }
         )
     }
 
-    suspend fun transcribeAndTranslateAudioParts(
+    suspend fun transcribeOriginalAudioParts(
         videoTitle: String,
         scenes: List<ScenePart>,
         audioFilesByPartIndex: Map<Int, File>,
@@ -209,8 +238,11 @@ class RecapAiRepository(context: Context) {
         onBatchCompleted: (batchScripts: List<GeneratedSceneScript>, progressPct: Int) -> Unit = { _, _ -> }
     ): Result<List<GeneratedSceneScript>> {
         return try {
-            ensureFirebaseInitialized(appContext)
-                ?: return Result.failure(IllegalStateException("Firebase initialization failed. Check google-services.json configuration."))
+            val activeKey = customApiKey.trim()
+            if (activeKey.isEmpty()) {
+                ensureFirebaseInitialized(appContext)
+                    ?: return Result.failure(IllegalStateException("Firebase unavailable. Enter your Gemini API Key in the About tab."))
+            }
             val effectivePrepared = preparedAudioByPartIndex.ifEmpty {
                 audioFilesByPartIndex.mapNotNull { (idx, file) ->
                     val part = scenes.getOrNull(idx) ?: return@mapNotNull null
@@ -242,56 +274,86 @@ class RecapAiRepository(context: Context) {
                 batches.mapIndexed { batchIdx, batch ->
                     async {
                         semaphore.withPermit {
-                            val response = withTimeout(90_000L) {
-                                audioTranslationModel.generateContent(
-                                    content {
-                                        text(
-                                            buildString {
-                                                appendLine("You are an expert movie dialogue transcriber and Burmese translator.")
-                                                appendLine("Movie Title: $videoTitle | Batch ${batchIdx + 1}/$totalBatches")
-                                                appendLine("Source Spoken Language Focus: ${sourceLanguage.promptHint}")
-                                                appendLine("Task: For each 20-second part below:")
-                                                appendLine("1) Listen closely to the attached audio clip and extract/transcribe the exact original spoken text/dialogue in its original language (${sourceLanguage.promptHint}) into 'originalSummary'.")
-                                                appendLine("2) Translate that extracted original text into smooth, natural, engaging Burmese text in 'burmeseNarration' suitable for synced voiceover dubbing.")
-                                                appendLine("If no spoken dialogue is audible in a clip, capture the scene action/context in 'originalSummary' and refine natural Burmese text in 'burmeseNarration'.")
-                                            }
-                                        )
+                            val headerPrompt = buildString {
+                                appendLine("You are an expert movie dialogue speech-to-text transcriber.")
+                                appendLine("Movie Title: $videoTitle | Batch ${batchIdx + 1}/$totalBatches")
+                                appendLine("Source Spoken Language Focus: ${sourceLanguage.promptHint}")
+                                appendLine("Task: Listen closely to each attached 20-second audio clip and transcribe ONLY the exact original spoken dialogue/speech in its original language (${sourceLanguage.promptHint}) into 'originalText'.")
+                                appendLine("Do NOT translate into Burmese or another language. Keep exact original words.")
+                                appendLine("If a clip has only music, SFX, or silence with no speech, return a brief bracketed note like '[Music / SFX]' or '[Silent scene]'.")
+                            }
 
+                            val rawJson = withTimeout(90_000L) {
+                                if (activeKey.isNotEmpty()) {
+                                    val partsJson = JSONArray().apply {
+                                        put(JSONObject().put("text", headerPrompt))
                                         for ((partIndex, part) in batch) {
-                                            val contextHint = part.burmeseText.ifBlank { part.originalText }.trim()
                                             val prepared = effectivePrepared[partIndex]
                                             val fallbackFile = audioFilesByPartIndex[partIndex]
-                                            val audioFile = prepared?.wavFile ?: fallbackFile
-                                            val hasValidFile = audioFile != null && audioFile.exists() && audioFile.length() > 44L
+                                            val validAudioFile = (prepared?.wavFile ?: fallbackFile)
+                                                ?.takeIf { it.exists() && it.length() > 44L }
 
-                                            text(
-                                                buildString {
-                                                    append("[Part ${part.id} | ${part.startFormatted}-${part.endFormatted}]")
-                                                    if (contextHint.isNotEmpty()) {
-                                                        append(" Context: $contextHint")
+                                            put(
+                                                JSONObject().put(
+                                                    "text",
+                                                    buildString {
+                                                        append("[Part ${part.id} | ${part.startFormatted}-${part.endFormatted}]")
+                                                        if (validAudioFile == null) {
+                                                            append(" (No audio file extracted)")
+                                                        } else if (prepared != null && !prepared.hasSpeechSignal) {
+                                                            append(" (Low speech energy / SFX-ambient clip)")
+                                                        }
                                                     }
-                                                    if (!hasValidFile) {
-                                                        append(" (No audible speech extracted; use context)")
-                                                    } else if (prepared != null && !prepared.hasSpeechSignal) {
-                                                        append(" (Low speech energy / SFX-ambient clip)")
-                                                    }
-                                                }
+                                                )
                                             )
-                                            if (hasValidFile) {
-                                                val safeFile = audioFile!!
+                                            if (validAudioFile != null) {
                                                 val mime = prepared?.geminiMimeType ?: "audio/wav"
-                                                val bytes = safeFile.readBytes()
+                                                val bytes = validAudioFile.readBytes()
                                                 if (bytes.size <= 12 * 1024 * 1024) {
-                                                    inlineData(bytes, mime)
+                                                    put(bytesToInlinePart(bytes, mime))
                                                 }
                                             }
                                         }
                                     }
-                                )
-                            }
+                                    callGeminiRestJson(
+                                        apiKey = activeKey,
+                                        partsArray = partsJson,
+                                        schemaJson = buildAudioTranscriptionRestSchema()
+                                    )
+                                } else {
+                                    val response = audioTranscriptionModel.generateContent(
+                                        content {
+                                            text(headerPrompt)
+                                            for ((partIndex, part) in batch) {
+                                                val prepared = effectivePrepared[partIndex]
+                                                val fallbackFile = audioFilesByPartIndex[partIndex]
+                                                val validAudioFile = (prepared?.wavFile ?: fallbackFile)
+                                                    ?.takeIf { it.exists() && it.length() > 44L }
 
-                            val rawJson = response.text?.trim()
-                                ?: throw IllegalStateException("Gemini returned an empty translation response on batch ${batchIdx + 1}.")
+                                                text(
+                                                    buildString {
+                                                        append("[Part ${part.id} | ${part.startFormatted}-${part.endFormatted}]")
+                                                        if (validAudioFile == null) {
+                                                            append(" (No audio file extracted)")
+                                                        } else if (prepared != null && !prepared.hasSpeechSignal) {
+                                                            append(" (Low speech energy / SFX-ambient clip)")
+                                                        }
+                                                    }
+                                                )
+                                                if (validAudioFile != null) {
+                                                    val mime = prepared?.geminiMimeType ?: "audio/wav"
+                                                    val bytes = validAudioFile.readBytes()
+                                                    if (bytes.size <= 12 * 1024 * 1024) {
+                                                        inlineData(bytes, mime)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    )
+                                    response.text?.trim()
+                                        ?: throw IllegalStateException("Gemini returned an empty transcription response on batch ${batchIdx + 1}.")
+                                }
+                            }
                             val json = JSONObject(rawJson)
                             val partsArray = json.getJSONArray("parts")
                             val batchParsed = buildList {
@@ -301,8 +363,8 @@ class RecapAiRepository(context: Context) {
                                     add(
                                         GeneratedSceneScript(
                                             partNumber = item.optInt("partNumber", fallbackPartNum),
-                                            originalSummary = item.optString("originalSummary", ""),
-                                            burmeseNarration = item.optString("burmeseNarration", "")
+                                            originalSummary = item.optString("originalText", ""),
+                                            burmeseNarration = ""
                                         )
                                     )
                                 }
@@ -319,59 +381,77 @@ class RecapAiRepository(context: Context) {
             val allParsed = batchResults.flatten().sortedBy { it.partNumber }
             Result.success(allParsed)
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Audio transcription & translation timed out", e)
-            Result.failure(IllegalStateException("Audio translation timed out on a batch. Already-translated parts were kept."))
+            Log.e(TAG, "Audio transcription timed out", e)
+            Result.failure(IllegalStateException("Original audio transcription timed out on a batch. Already-transcribed parts were kept."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Audio transcription & translation failed", e)
+            Log.e(TAG, "Audio transcription failed", e)
             Result.failure(e)
         }
     }
 
-    suspend fun transcribeSingleAudioPart(
+    suspend fun transcribeSingleOriginalAudioPart(
         videoTitle: String,
         part: ScenePart,
         audioFile: File?,
         sourceLanguage: SourceAudioLanguage = SourceAudioLanguage.AUTO
     ): Result<GeneratedSceneScript> {
         return try {
-            ensureFirebaseInitialized(appContext)
-                ?: return Result.failure(IllegalStateException("Firebase initialization failed."))
-            val hasValidFile = audioFile != null && audioFile.exists() && audioFile.length() > 44L
-            val contextHint = part.burmeseText.ifBlank { part.originalText }.trim()
-            val response = withTimeout(60_000L) {
-                audioTranslationModel.generateContent(
-                    content {
-                        text(
-                            buildString {
-                                appendLine("You are an expert movie dialogue transcriber and Burmese translator.")
-                                appendLine("Movie Title: $videoTitle | Part #${part.id} (${part.startFormatted}-${part.endFormatted})")
-                                appendLine("Source Spoken Language Focus: ${sourceLanguage.promptHint}")
-                                appendLine("1) Transcribe original spoken dialogue into 'originalSummary'.")
-                                appendLine("2) Translate into smooth, natural Burmese voiceover dialogue in 'burmeseNarration'.")
-                                if (contextHint.isNotEmpty()) appendLine("Current text hint: $contextHint")
-                            }
-                        )
-                        if (hasValidFile) {
-                            val bytes = audioFile!!.readBytes()
+            val activeKey = customApiKey.trim()
+            if (activeKey.isEmpty()) {
+                ensureFirebaseInitialized(appContext)
+                    ?: return Result.failure(IllegalStateException("Firebase unavailable. Enter your Gemini API Key in the About tab."))
+            }
+            val validAudioFile = audioFile?.takeIf { it.exists() && it.length() > 44L }
+            val promptText = buildString {
+                appendLine("You are an expert movie dialogue speech-to-text transcriber.")
+                appendLine("Movie Title: $videoTitle | Part #${part.id} (${part.startFormatted}-${part.endFormatted})")
+                appendLine("Source Spoken Language Focus: ${sourceLanguage.promptHint}")
+                appendLine("Transcribe ONLY the exact original spoken dialogue heard in the attached audio in its original language into 'originalText'. Do NOT translate.")
+                appendLine("If no speech is audible, return '[Music / SFX]' or '[Silent scene]'.")
+            }
+
+            val rawJson = withTimeout(60_000L) {
+                if (activeKey.isNotEmpty()) {
+                    val partsJson = JSONArray().apply {
+                        put(JSONObject().put("text", promptText))
+                        if (validAudioFile != null) {
+                            val bytes = validAudioFile.readBytes()
                             if (bytes.size <= 12 * 1024 * 1024) {
-                                inlineData(bytes, "audio/wav")
+                                put(bytesToInlinePart(bytes, "audio/wav"))
                             }
                         }
                     }
-                )
+                    callGeminiRestJson(
+                        apiKey = activeKey,
+                        partsArray = partsJson,
+                        schemaJson = buildAudioTranscriptionRestSchema()
+                    )
+                } else {
+                    val response = audioTranscriptionModel.generateContent(
+                        content {
+                            text(promptText)
+                            if (validAudioFile != null) {
+                                val bytes = validAudioFile.readBytes()
+                                if (bytes.size <= 12 * 1024 * 1024) {
+                                    inlineData(bytes, "audio/wav")
+                                }
+                            }
+                        }
+                    )
+                    response.text?.trim()
+                        ?: throw IllegalStateException("Gemini returned an empty response.")
+                }
             }
-            val rawJson = response.text?.trim()
-                ?: return Result.failure(IllegalStateException("Gemini returned an empty response."))
             val json = JSONObject(rawJson)
             val arr = json.getJSONArray("parts")
             val item = if (arr.length() > 0) arr.getJSONObject(0) else throw IllegalStateException("No part returned.")
             Result.success(
                 GeneratedSceneScript(
                     partNumber = item.optInt("partNumber", part.id),
-                    originalSummary = item.optString("originalSummary", part.originalText),
-                    burmeseNarration = item.optString("burmeseNarration", part.burmeseText)
+                    originalSummary = item.optString("originalText", part.originalText),
+                    burmeseNarration = ""
                 )
             )
         } catch (e: CancellationException) {
@@ -380,5 +460,150 @@ class RecapAiRepository(context: Context) {
             Log.e(TAG, "Single part transcription failed for Part #${part.id}", e)
             Result.failure(e)
         }
+    }
+
+    private suspend fun callGeminiRestJson(
+        apiKey: String,
+        partsArray: JSONArray,
+        schemaJson: JSONObject
+    ): String = withContext(Dispatchers.IO) {
+        val modelCandidates = listOf("gemini-2.5-flash", "gemini-2.5-flash-lite")
+        var lastError: Exception? = null
+        val payload = JSONObject().apply {
+            put("contents", JSONArray().put(JSONObject().put("parts", partsArray)))
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("responseMimeType", "application/json")
+                    put("responseSchema", schemaJson)
+                }
+            )
+        }.toString()
+
+        for (modelId in modelCandidates) {
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 20_000
+                    readTimeout = 75_000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    setRequestProperty("x-goog-api-key", apiKey)
+                }
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val rawResponse = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                if (code !in 200..299) {
+                    val errMsg = runCatching {
+                        JSONObject(rawResponse).optJSONObject("error")?.optString("message").orEmpty()
+                    }.getOrDefault("").ifBlank { "Gemini API HTTP $code" }
+                    lastError = IllegalStateException(errMsg)
+                    if (code == 404) continue
+                    throw lastError
+                }
+
+                val root = JSONObject(rawResponse)
+                val textOut = root.optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?.optJSONObject(0)
+                    ?.optString("text")
+                    ?.trim()
+                if (!textOut.isNullOrBlank()) return@withContext textOut
+                throw IllegalStateException("Gemini API returned an empty text candidate.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (e.message?.contains("404") != true) break
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        throw lastError ?: IllegalStateException("Gemini API request failed.")
+    }
+
+    private fun bitmapToInlinePart(bitmap: Bitmap): JSONObject {
+        val out = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 82, out)
+        return bytesToInlinePart(out.toByteArray(), "image/jpeg")
+    }
+
+    private fun bytesToInlinePart(bytes: ByteArray, mimeType: String): JSONObject {
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        return JSONObject().put(
+            "inlineData",
+            JSONObject().apply {
+                put("mimeType", mimeType)
+                put("data", b64)
+            }
+        )
+    }
+
+    private fun buildRecapRestSchema(): JSONObject = JSONObject().apply {
+        put("type", "OBJECT")
+        put(
+            "properties",
+            JSONObject().apply {
+                put("storySummary", JSONObject().put("type", "STRING"))
+                put(
+                    "parts",
+                    JSONObject().apply {
+                        put("type", "ARRAY")
+                        put(
+                            "items",
+                            JSONObject().apply {
+                                put("type", "OBJECT")
+                                put(
+                                    "properties",
+                                    JSONObject().apply {
+                                        put("partNumber", JSONObject().put("type", "INTEGER"))
+                                        put("originalSummary", JSONObject().put("type", "STRING"))
+                                        put("burmeseNarration", JSONObject().put("type", "STRING"))
+                                    }
+                                )
+                                put("required", JSONArray().put("partNumber").put("originalSummary").put("burmeseNarration"))
+                            }
+                        )
+                    }
+                )
+            }
+        )
+        put("required", JSONArray().put("storySummary").put("parts"))
+    }
+
+    private fun buildAudioTranscriptionRestSchema(): JSONObject = JSONObject().apply {
+        put("type", "OBJECT")
+        put(
+            "properties",
+            JSONObject().apply {
+                put(
+                    "parts",
+                    JSONObject().apply {
+                        put("type", "ARRAY")
+                        put(
+                            "items",
+                            JSONObject().apply {
+                                put("type", "OBJECT")
+                                put(
+                                    "properties",
+                                    JSONObject().apply {
+                                        put("partNumber", JSONObject().put("type", "INTEGER"))
+                                        put("originalText", JSONObject().put("type", "STRING"))
+                                    }
+                                )
+                                put("required", JSONArray().put("partNumber").put("originalText"))
+                            }
+                        )
+                    }
+                )
+            }
+        )
+        put("required", JSONArray().put("parts"))
     }
 }

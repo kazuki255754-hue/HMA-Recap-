@@ -521,7 +521,7 @@ fun VoiceSelectorDialog(
                             color = Color.White
                         )
                         Text(
-                            text = "Gemini Neural Voices (M3 / F3) + Pro Mastering",
+                            text = "Gemini Neural Voices (M6 / F3) + Male Shifter",
                             style = MaterialTheme.typography.bodySmall,
                             color = StudioTextSecondary
                         )
@@ -536,7 +536,7 @@ fun VoiceSelectorDialog(
                 }
 
                 VoiceGroupGrid(
-                    header = "ယောင်္ကျားလေး အသံ ၃ မျိုး (Male Voices)",
+                    header = "ယောက်ျားလေး အသံ ၆ မျိုး (Male Voices)",
                     headerColor = StudioCyanLight,
                     voices = StudioVoiceCatalog.filter { it.gender == VoiceGender.MALE },
                     selectedVoice = selectedVoice,
@@ -747,6 +747,7 @@ private fun VoiceGroupGrid(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
+                    .testTag("voice_option_${persona.id.lowercase()}")
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),

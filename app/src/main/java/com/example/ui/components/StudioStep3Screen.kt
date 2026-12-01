@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
@@ -94,47 +95,16 @@ fun StudioStep3Screen(
     StudioCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = labels.step3Heading,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Color.White,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    Surface(
-                        color = StudioCyan.copy(alpha = 0.16f),
-                        shape = CircleShape,
-                        border = BorderStroke(1.dp, StudioCyanLight.copy(alpha = 0.35f))
-                    ) {
-                        Text(
-                            text = "${state.scenes.size} Parts",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = StudioCyanLight,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = labels.step3Desc,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = StudioTextSecondary
-                )
-            }
-            Spacer(modifier = Modifier.width(8.dp))
             OutlinedButton(
                 onClick = onBackToStep2,
                 border = BorderStroke(1.dp, StudioBorder),
                 shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.heightIn(min = 48.dp)
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("step3_back_button")
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -310,7 +280,7 @@ fun StudioStep3Screen(
                     Text(
                         text = when {
                             runningState != null -> "Transcribing (${runningState.progressPercent}%) • Tap to Stop"
-                            hasAnyScripts -> "Re-Transcribe & Translate All (${state.parallelWorkers} Workers)"
+                            hasAnyScripts -> "Re-Transcribe Original Text (${state.parallelWorkers} Workers)"
                             else -> "${labels.btnExtractTranslate} (${state.parallelWorkers} Workers)"
                         },
                         style = MaterialTheme.typography.labelLarge,
@@ -505,7 +475,6 @@ fun StudioStep3Screen(
                             val hasAudio = !part.extractedAudioPath.isNullOrBlank()
                             val hasBurmese = part.burmeseText.isNotBlank()
                             val isRetranscribing = state.retranscribingPartId == part.id
-                            val displayScript = part.burmeseText.ifBlank { part.originalText }
 
                             Surface(
                                 color = StudioBgDeep,
@@ -579,27 +548,23 @@ fun StudioStep3Screen(
                                         border = BorderStroke(1.dp, StudioBorder),
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .heightIn(min = 64.dp)
+                                            .heightIn(min = 72.dp)
                                             .testTag("edit_part_script_${part.id}")
                                     ) {
+                                        val activeScript = part.burmeseText.ifBlank { part.originalText }
                                         Column(
                                             modifier = Modifier.padding(8.dp),
-                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
-                                            if (part.originalText.isNotBlank() && hasBurmese) {
-                                                Text(
-                                                    text = part.originalText,
-                                                    fontSize = 10.sp,
-                                                    color = StudioTextMuted,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
                                             Text(
-                                                text = displayScript.ifBlank { "(Ready • Tap Start or Edit)" },
+                                                text = activeScript.ifBlank { "(Ready • Tap Start or Edit)" },
                                                 fontSize = 11.sp,
-                                                color = if (hasBurmese) Color.White else if (part.originalText.isNotBlank()) Color(0xFFCBD5E1) else StudioTextMuted,
-                                                maxLines = 3,
+                                                color = when {
+                                                    hasBurmese -> Color.White
+                                                    part.originalText.isNotBlank() -> Color(0xFFCBD5E1)
+                                                    else -> StudioTextMuted
+                                                },
+                                                maxLines = 4,
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
@@ -713,17 +678,19 @@ fun StudioStep3Screen(
 
         Spacer(modifier = Modifier.height(14.dp))
 
+        val step4Locked = state.maxUnlockedStep < 4
         GradientPrimaryButton(
             text = labels.ctaNextStep4,
             onClick = onNextStep4,
+            locked = step4Locked,
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("step3_next_step4_button"),
             trailingIcon = {
                 Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                    imageVector = if (step4Locked) Icons.Filled.Lock else Icons.AutoMirrored.Filled.ArrowForward,
                     contentDescription = null,
-                    tint = Color.White,
+                    tint = if (step4Locked) StudioTextSecondary else Color.White,
                     modifier = Modifier.size(18.dp)
                 )
             }

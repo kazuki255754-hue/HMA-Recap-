@@ -961,7 +961,8 @@ object VideoStudioEngine {
                 videoEffects.add(OverlayEffect(listOf(bitmapOverlay)))
             }
 
-            val hasNarrationWav = narrationWavFile != null && narrationWavFile.exists() && narrationWavFile.length() > 44L
+            val validNarrationWav = narrationWavFile?.takeIf { it.exists() && it.length() > 44L }
+            val hasNarrationWav = validNarrationWav != null
 
             val clippedItems = if (segments.isEmpty()) {
                 listOf(
@@ -1031,10 +1032,10 @@ object VideoStudioEngine {
                 segments.isNotEmpty() -> segments.sumOf { it.durationMs }.coerceAtLeast(1000L)
                 else -> readMediaDurationMs(context, sourceUri).coerceAtLeast(1000L)
             }
-            if (hasNarrationWav && narrationWavFile != null) {
+            if (validNarrationWav != null) {
                 val videoSeq = EditedMediaItemSequence.Builder(clippedItems).build()
-                val wavDurationMs = readMediaDurationMs(context, Uri.fromFile(narrationWavFile))
-                val audioMediaBuilder = MediaItem.Builder().setUri(Uri.fromFile(narrationWavFile))
+                val wavDurationMs = readMediaDurationMs(context, Uri.fromFile(validNarrationWav))
+                val audioMediaBuilder = MediaItem.Builder().setUri(Uri.fromFile(validNarrationWav))
                 if (wavDurationMs > partTotalMs && partTotalMs > 500L) {
                     audioMediaBuilder.setClippingConfiguration(
                         MediaItem.ClippingConfiguration.Builder()

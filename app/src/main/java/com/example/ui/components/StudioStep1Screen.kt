@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
@@ -49,7 +50,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -247,22 +247,6 @@ private fun VideoPreviewSectionCard(
                             contentDescription = stringResource(R.string.cd_select_video),
                             tint = StudioCyanLight,
                             modifier = Modifier.size(32.dp)
-                        )
-                    }
-
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = labels.dropzoneHeading,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = Color.White,
-                            textAlign = TextAlign.Center
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = labels.dropzoneSub,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = StudioTextSecondary,
-                            textAlign = TextAlign.Center
                         )
                     }
 
@@ -539,15 +523,17 @@ private fun VideoSettingsSectionCard(
 
             Spacer(modifier = Modifier.height(4.dp))
 
+            val step2Locked = state.maxUnlockedStep < 2
             GradientPrimaryButton(
                 text = labels.ctaNextStep2,
                 onClick = onNextStep2,
+                locked = step2Locked,
                 modifier = Modifier.testTag("next_step2_button"),
                 trailingIcon = {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                        imageVector = if (step2Locked) Icons.Filled.Lock else Icons.AutoMirrored.Filled.ArrowForward,
                         contentDescription = null,
-                        tint = Color.White,
+                        tint = if (step2Locked) StudioTextSecondary else Color.White,
                         modifier = Modifier.size(18.dp)
                     )
                 }

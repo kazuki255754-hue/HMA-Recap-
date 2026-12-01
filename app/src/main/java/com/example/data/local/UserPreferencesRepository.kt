@@ -12,7 +12,8 @@ private val Context.studioDataStore by preferencesDataStore(name = "hma_studio_p
 
 class UserPreferencesRepository(private val context: Context) {
     private val languageKey = stringPreferencesKey("app_language")
-    private val githubRepoKey = stringPreferencesKey("github_repo_slug")
+    private val geminiApiKeyPref = stringPreferencesKey("gemini_api_key")
+    private val selectedVoiceIdKey = stringPreferencesKey("selected_voice_id")
 
     val languageFlow: Flow<AppLanguage> = context.studioDataStore.data.map { prefs ->
         when (prefs[languageKey]) {
@@ -21,8 +22,12 @@ class UserPreferencesRepository(private val context: Context) {
         }
     }
 
-    val githubRepoFlow: Flow<String> = context.studioDataStore.data.map { prefs ->
-        prefs[githubRepoKey].orEmpty()
+    val geminiApiKeyFlow: Flow<String> = context.studioDataStore.data.map { prefs ->
+        prefs[geminiApiKeyPref].orEmpty()
+    }
+
+    val selectedVoiceIdFlow: Flow<String> = context.studioDataStore.data.map { prefs ->
+        prefs[selectedVoiceIdKey].orEmpty()
     }
 
     suspend fun setLanguage(language: AppLanguage) {
@@ -31,9 +36,25 @@ class UserPreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun setGithubRepo(repoSlug: String) {
+    suspend fun setGeminiApiKey(apiKey: String) {
         context.studioDataStore.edit { prefs ->
-            prefs[githubRepoKey] = repoSlug.trim()
+            val trimmed = apiKey.trim()
+            if (trimmed.isEmpty()) {
+                prefs.remove(geminiApiKeyPref)
+            } else {
+                prefs[geminiApiKeyPref] = trimmed
+            }
+        }
+    }
+
+    suspend fun setSelectedVoiceId(voiceId: String) {
+        context.studioDataStore.edit { prefs ->
+            val trimmed = voiceId.trim()
+            if (trimmed.isEmpty()) {
+                prefs.remove(selectedVoiceIdKey)
+            } else {
+                prefs[selectedVoiceIdKey] = trimmed
+            }
         }
     }
 }

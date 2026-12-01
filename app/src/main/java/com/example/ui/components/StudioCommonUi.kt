@@ -27,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Button
@@ -95,7 +96,6 @@ fun HmaLogoEmblem(modifier: Modifier = Modifier) {
             val w = size.width
             val h = size.height
             val cx = w / 2f
-            val cy = h / 2f
 
             // Inner cyan ring
             drawCircle(
@@ -293,12 +293,14 @@ fun GradientPrimaryButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    locked: Boolean = false,
     leadingIcon: @Composable (() -> Unit)? = null,
     trailingIcon: @Composable (() -> Unit)? = null
 ) {
     val gradientBrush = Brush.linearGradient(
         colors = listOf(StudioCyan, StudioIndigo, StudioPurple)
     )
+    val useActiveVisual = enabled && !locked
     Button(
         onClick = onClick,
         enabled = enabled,
@@ -306,7 +308,7 @@ fun GradientPrimaryButton(
         colors = ButtonDefaults.buttonColors(
             containerColor = Color.Transparent,
             disabledContainerColor = Color.Transparent,
-            contentColor = Color.White,
+            contentColor = if (locked) StudioTextSecondary else Color.White,
             disabledContentColor = Color.White.copy(alpha = 0.6f)
         ),
         shape = RoundedCornerShape(16.dp),
@@ -314,9 +316,12 @@ fun GradientPrimaryButton(
             .heightIn(min = 50.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(
-                brush = if (enabled) gradientBrush else Brush.linearGradient(
+                brush = if (useActiveVisual) gradientBrush else Brush.linearGradient(
                     listOf(Color(0xFF1E293B), Color(0xFF1E293B))
                 )
+            )
+            .then(
+                if (locked) Modifier.border(1.dp, Color(0xFF334155), RoundedCornerShape(16.dp)) else Modifier
             )
     ) {
         Row(
@@ -333,7 +338,7 @@ fun GradientPrimaryButton(
             Text(
                 text = text,
                 style = MaterialTheme.typography.labelLarge,
-                color = Color.White,
+                color = if (locked) StudioTextSecondary else Color.White,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -348,6 +353,7 @@ fun GradientPrimaryButton(
 @Composable
 fun StudioStepperBar(
     currentStep: Int,
+    maxUnlockedStep: Int = 5,
     labels: LocalizedLabels,
     onStepSelected: (Int) -> Unit
 ) {
@@ -374,23 +380,27 @@ fun StudioStepperBar(
             verticalAlignment = Alignment.CenterVertically
         ) {
             steps.forEachIndexed { idx, (stepNum, shortLabel) ->
-                val isActiveOrDone = currentStep >= stepNum
+                val isLocked = stepNum > maxUnlockedStep
                 val isCurrent = currentStep == stepNum
+                val isActiveOrDone = !isLocked && (currentStep >= stepNum || stepNum <= maxUnlockedStep)
                 StepperNode(
                     stepNumber = stepNum,
                     label = shortLabel,
                     isActiveOrDone = isActiveOrDone,
                     isCurrent = isCurrent,
+                    isLocked = isLocked,
                     modifier = Modifier
                         .weight(1f)
                         .testTag("stepper_$stepNum"),
                     onClick = { onStepSelected(stepNum) }
                 )
                 if (idx < steps.lastIndex) {
+                    val connectorUnlocked = stepNum < maxUnlockedStep
                     val connectorColor = when {
+                        !connectorUnlocked -> Color(0xFF334155)
                         currentStep > stepNum && stepNum >= 3 -> StudioPurple
                         currentStep > stepNum -> StudioCyanLight
-                        else -> Color(0xFF334155)
+                        else -> StudioCyan.copy(alpha = 0.45f)
                     }
                     Box(
                         modifier = Modifier
@@ -410,6 +420,7 @@ private fun StepperNode(
     label: String,
     isActiveOrDone: Boolean,
     isCurrent: Boolean,
+    isLocked: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
@@ -427,23 +438,36 @@ private fun StepperNode(
                 .size(if (isCurrent) 26.dp else 22.dp)
                 .clip(CircleShape)
                 .background(
-                    if (isActiveOrDone) {
-                        Brush.linearGradient(listOf(StudioCyanLight, StudioPurple))
-                    } else {
-                        Brush.linearGradient(listOf(StudioCardElevated, StudioCardElevated))
+                    when {
+                        isLocked -> Brush.linearGradient(listOf(Color(0xFF1E293B), Color(0xFF1E293B)))
+                        isActiveOrDone -> Brush.linearGradient(listOf(StudioCyanLight, StudioPurple))
+                        else -> Brush.linearGradient(listOf(StudioCardElevated, StudioCardElevated))
                     }
                 )
                 .then(
-                    if (isCurrent) Modifier.border(1.5.dp, Color.White.copy(alpha = 0.75f), CircleShape) else Modifier
+                    when {
+                        isCurrent -> Modifier.border(1.5.dp, Color.White.copy(alpha = 0.75f), CircleShape)
+                        isLocked -> Modifier.border(1.dp, Color(0xFF334155), CircleShape)
+                        else -> Modifier
+                    }
                 ),
             contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = stepNumber.toString(),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = if (isActiveOrDone) StudioBgDeep else StudioTextSecondary
-            )
+            if (isLocked) {
+                Icon(
+                    imageVector = Icons.Filled.Lock,
+                    contentDescription = "Step $stepNumber Locked",
+                    tint = Color(0xFF64748B),
+                    modifier = Modifier.size(12.dp)
+                )
+            } else {
+                Text(
+                    text = stepNumber.toString(),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (isActiveOrDone) StudioBgDeep else StudioTextSecondary
+                )
+            }
         }
         Spacer(modifier = Modifier.height(3.dp))
         Text(
@@ -451,6 +475,7 @@ private fun StepperNode(
             fontSize = 10.sp,
             fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
             color = when {
+                isLocked -> Color(0xFF64748B)
                 isCurrent -> Color.White
                 isActiveOrDone -> StudioCyanLight
                 else -> StudioTextSecondary

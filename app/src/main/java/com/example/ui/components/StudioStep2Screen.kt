@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -105,28 +106,16 @@ fun StudioStep2Screen(
     StudioCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = labels.step2Heading,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = Color.White
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = labels.step2Desc,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = StudioTextSecondary
-                )
-            }
-            Spacer(modifier = Modifier.width(8.dp))
             OutlinedButton(
                 onClick = onBackToStep1,
                 border = BorderStroke(1.dp, StudioBorder),
                 shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.heightIn(min = 48.dp)
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("step2_back_button")
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -198,14 +187,6 @@ fun StudioStep2Screen(
                         text = labels.btnAiStep2Recap,
                         style = MaterialTheme.typography.labelLarge,
                         color = Color.White,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = labels.btnAiStep2RecapDesc,
-                        fontSize = 11.sp,
-                        color = StudioCyanLight,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -595,17 +576,19 @@ fun StudioStep2Screen(
 
         Spacer(modifier = Modifier.height(14.dp))
 
+        val step3Locked = state.maxUnlockedStep < 3
         GradientPrimaryButton(
             text = labels.ctaNextStep3,
             onClick = onNextStep3,
+            locked = step3Locked,
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("step2_next_step3_button"),
             trailingIcon = {
                 Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                    imageVector = if (step3Locked) Icons.Filled.Lock else Icons.AutoMirrored.Filled.ArrowForward,
                     contentDescription = null,
-                    tint = Color.White,
+                    tint = if (step3Locked) StudioTextSecondary else Color.White,
                     modifier = Modifier.size(18.dp)
                 )
             }

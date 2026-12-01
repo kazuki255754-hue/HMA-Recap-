@@ -113,44 +113,9 @@ fun StudioStep5Screen(
     StudioCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = labels.step5Heading,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Color.White,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    Surface(
-                        color = StudioEmerald.copy(alpha = 0.16f),
-                        shape = CircleShape,
-                        border = BorderStroke(1.dp, StudioEmerald.copy(alpha = 0.35f))
-                    ) {
-                        Text(
-                            text = "${state.dubbedParts.size}/${state.scenes.size}",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = StudioEmerald,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "${state.aspectPreset.label} • ${if (state.blurConfig.enabled) "Blur Active" else "Clean Video"}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = StudioCyanLight,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Spacer(modifier = Modifier.width(8.dp))
             OutlinedButton(
                 onClick = onBackToStep4,
                 border = BorderStroke(1.dp, StudioBorder),

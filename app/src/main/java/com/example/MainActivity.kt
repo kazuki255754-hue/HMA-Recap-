@@ -396,6 +396,7 @@ fun HmaRecapApp(
                             AppTab.STUDIO -> {
                                 StudioStepperBar(
                                     currentStep = state.studioStep,
+                                    maxUnlockedStep = state.maxUnlockedStep,
                                     labels = labels,
                                     onStepSelected = { studioViewModel.setStudioStep(it) }
                                 )
@@ -552,18 +553,18 @@ fun HmaRecapApp(
 
                             AppTab.ABOUT -> {
                                 AboutScreen(
-                                    labels = labels,
-                                    githubRepoSlug = state.githubRepoSlug,
-                                    updateState = state.updateState,
-                                    onUpdateRepoSlug = { studioViewModel.updateGithubRepoSlug(it) },
-                                    onCheckForUpdate = { studioViewModel.checkForAppUpdate() },
-                                    onOpenReleaseUrl = { releaseUrl ->
+                                    geminiApiKeyInput = state.geminiApiKeyInput,
+                                    savedGeminiApiKey = state.savedGeminiApiKey,
+                                    onUpdateGeminiKeyInput = { studioViewModel.updateGeminiApiKeyInput(it) },
+                                    onSaveGeminiKey = { studioViewModel.saveGeminiApiKey() },
+                                    onClearGeminiKey = { studioViewModel.clearGeminiApiKey() },
+                                    onOpenUrl = { targetUrl ->
                                         try {
                                             context.startActivity(
-                                                Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl))
+                                                Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl))
                                             )
                                         } catch (_: Exception) {
-                                            studioViewModel.emitToast("No browser found to open $releaseUrl")
+                                            studioViewModel.emitToast("No app found to open $targetUrl")
                                         }
                                     }
                                 )

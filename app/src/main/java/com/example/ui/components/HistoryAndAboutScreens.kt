@@ -1,6 +1,9 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,15 +18,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.SystemUpdate
-import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -33,24 +36,38 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.BuildConfig
+import com.example.R
 import com.example.data.local.ExportHistoryEntity
-import com.example.model.AppUpdateUiState
 import com.example.model.LocalizedLabels
 import com.example.ui.theme.StudioBgDeep
 import com.example.ui.theme.StudioBorder
 import com.example.ui.theme.StudioCyan
 import com.example.ui.theme.StudioCyanLight
 import com.example.ui.theme.StudioEmerald
-import com.example.ui.theme.StudioPurple
 import com.example.ui.theme.StudioRose
 import com.example.ui.theme.StudioTextMuted
 import com.example.ui.theme.StudioTextSecondary
@@ -193,83 +210,174 @@ fun HistoryScreen(
 
 @Composable
 fun AboutScreen(
-    labels: LocalizedLabels,
-    githubRepoSlug: String,
-    updateState: AppUpdateUiState,
-    onUpdateRepoSlug: (String) -> Unit,
-    onCheckForUpdate: () -> Unit,
-    onOpenReleaseUrl: (String) -> Unit
+    geminiApiKeyInput: String,
+    savedGeminiApiKey: String,
+    onUpdateGeminiKeyInput: (String) -> Unit,
+    onSaveGeminiKey: () -> Unit,
+    onClearGeminiKey: () -> Unit,
+    onOpenUrl: (String) -> Unit
 ) {
+    var showKeyPlaintext by remember { mutableStateOf(false) }
+    val hasSavedKey = savedGeminiApiKey.isNotBlank()
+
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        // Brand Profile Card matching reference layout with FB, YouTube, Messenger
         StudioCard {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.hma_recap_icon_1795890154857),
+                    contentDescription = "HMA Movie Recap",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(80.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .border(1.dp, StudioBorder, RoundedCornerShape(22.dp))
+                )
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Text(
+                    text = "HMA Movie Recap",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                Text(
+                    text = "Version ${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StudioTextSecondary
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Surface(
+                    color = StudioCyan.copy(alpha = 0.12f),
+                    shape = CircleShape,
+                    border = BorderStroke(1.dp, StudioCyanLight.copy(alpha = 0.45f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Verified,
+                            contentDescription = null,
+                            tint = StudioCyanLight,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "HMA Digital Studio",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = StudioCyanLight
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(20.dp))
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SocialCircleButton(
+                        contentDescription = "Facebook",
+                        testTag = "about_facebook_button",
+                        onClick = { onOpenUrl("https://www.facebook.com/share/1MeAzJzgmN/") }
+                    ) {
+                        FacebookBrandIcon(modifier = Modifier.size(24.dp))
+                    }
+
+                    SocialCircleButton(
+                        contentDescription = "YouTube",
+                        testTag = "about_youtube_button",
+                        onClick = { onOpenUrl("https://www.youtube.com/@HMA-2.0") }
+                    ) {
+                        YouTubeBrandIcon(modifier = Modifier.size(26.dp))
+                    }
+
+                    SocialCircleButton(
+                        contentDescription = "Messenger",
+                        testTag = "about_messenger_button",
+                        onClick = { onOpenUrl("https://m.me/hlaingminaung2551") }
+                    ) {
+                        MessengerBrandIcon(modifier = Modifier.size(24.dp))
+                    }
+                }
+            }
+        }
+
+        // Gemini API Key Card for App Workflow
+        StudioCard(borderColor = StudioCyanLight.copy(alpha = 0.35f)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "HMA Movie Recap — AI Studio",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = Color.White,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.weight(1f)
-                )
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Key,
+                        contentDescription = null,
+                        tint = StudioCyanLight,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Gemini API Key",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color.White
+                    )
+                }
                 Surface(
-                    color = StudioCyan.copy(alpha = 0.16f),
+                    color = if (hasSavedKey) StudioEmerald.copy(alpha = 0.18f) else StudioCyan.copy(alpha = 0.16f),
                     shape = CircleShape,
-                    border = BorderStroke(1.dp, StudioCyanLight.copy(alpha = 0.35f))
+                    border = BorderStroke(
+                        1.dp,
+                        if (hasSavedKey) StudioEmerald.copy(alpha = 0.45f) else StudioCyanLight.copy(alpha = 0.35f)
+                    )
                 ) {
                     Text(
-                        text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-                        fontSize = 11.sp,
+                        text = if (hasSavedKey) "Key Active" else "Default AI",
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
-                        color = StudioCyanLight,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        color = if (hasSavedKey) StudioEmerald else StudioCyanLight,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "Package ID: ${BuildConfig.APPLICATION_ID}",
-                fontSize = 11.sp,
-                color = StudioPurple
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = labels.aboutBody,
-                style = MaterialTheme.typography.bodyMedium,
-                color = StudioTextSecondary
-            )
-        }
 
-        StudioCard(borderColor = StudioPurple.copy(alpha = 0.35f)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Filled.SystemUpdate,
-                    contentDescription = null,
-                    tint = StudioCyanLight,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = "App Updates & GitHub Release Channel",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = Color.White
-                )
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "Link your GitHub repo (owner/repo) to check for newer releases and download APK updates directly after publishing.",
-                style = MaterialTheme.typography.bodySmall,
-                color = StudioTextSecondary
-            )
             Spacer(modifier = Modifier.height(10.dp))
 
             OutlinedTextField(
-                value = githubRepoSlug,
-                onValueChange = onUpdateRepoSlug,
-                label = { Text("GitHub Repository (owner/repo)") },
-                placeholder = { Text("e.g. username/hma-movie-recap", color = StudioTextMuted) },
+                value = geminiApiKeyInput,
+                onValueChange = onUpdateGeminiKeyInput,
+                label = { Text("Gemini API Key (AIza...)") },
+                placeholder = { Text("Paste Gemini API Key", color = StudioTextMuted) },
                 singleLine = true,
+                visualTransformation = if (showKeyPlaintext) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(
+                        onClick = { showKeyPlaintext = !showKeyPlaintext },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (showKeyPlaintext) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                            contentDescription = if (showKeyPlaintext) "Hide key" else "Show key",
+                            tint = StudioTextSecondary
+                        )
+                    }
+                },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = StudioCyanLight,
                     unfocusedBorderColor = StudioBorder,
@@ -282,217 +390,150 @@ fun AboutScreen(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .testTag("github_repo_input")
+                    .testTag("gemini_api_key_input")
             )
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            val isChecking = updateState is AppUpdateUiState.Checking
-            GradientPrimaryButton(
-                text = if (isChecking) "Checking GitHub Releases..." else "Check for Update",
-                onClick = onCheckForUpdate,
-                enabled = !isChecking,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("check_update_button"),
-                leadingIcon = {
-                    if (isChecking) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GradientPrimaryButton(
+                    text = "Save Key",
+                    onClick = onSaveGeminiKey,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("save_gemini_key_button"),
+                    leadingIcon = {
                         Icon(
-                            imageVector = Icons.Filled.SystemUpdate,
+                            imageVector = Icons.Filled.Check,
                             contentDescription = null,
                             tint = Color.White,
                             modifier = Modifier.size(18.dp)
                         )
                     }
-                }
-            )
-
-            when (updateState) {
-                is AppUpdateUiState.UpToDate -> {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Surface(
-                        color = StudioEmerald.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, StudioEmerald.copy(alpha = 0.45f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Text(
-                                text = "Up to date (v${updateState.currentVersion})",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = StudioEmerald
-                            )
-                            Text(
-                                text = "Latest release on GitHub: ${updateState.latestTag}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = StudioTextSecondary
-                            )
-                        }
-                    }
-                }
-
-                is AppUpdateUiState.UpdateAvailable -> {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Surface(
-                        color = StudioCyan.copy(alpha = 0.16f),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, StudioCyanLight.copy(alpha = 0.55f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "New Update Ready: ${updateState.latestVersion}",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = StudioCyanLight
-                            )
-                            Text(
-                                text = "Installed: v${updateState.currentVersion}",
-                                fontSize = 11.sp,
-                                color = Color.White
-                            )
-                            if (updateState.releaseNotes.isNotBlank()) {
-                                Text(
-                                    text = updateState.releaseNotes,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = StudioTextSecondary,
-                                    maxLines = 4,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = { onOpenReleaseUrl(updateState.releaseUrl) },
-                                border = BorderStroke(1.dp, StudioCyanLight.copy(alpha = 0.6f)),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .testTag("download_update_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Download,
-                                    contentDescription = null,
-                                    tint = StudioCyanLight,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Open Release Download", color = StudioCyanLight)
-                            }
-                        }
-                    }
-                }
-
-                is AppUpdateUiState.Error -> {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Surface(
-                        color = StudioRose.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, StudioRose.copy(alpha = 0.45f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = updateState.message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFFECDD3),
-                            modifier = Modifier.padding(12.dp)
-                        )
-                    }
-                }
-
-                AppUpdateUiState.Idle, AppUpdateUiState.Checking -> Unit
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-            Surface(
-                color = StudioBgDeep,
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, StudioBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = "Update Compatibility Rules:\n• Keep Application ID (${BuildConfig.APPLICATION_ID}) unchanged.\n• Increment versionCode & versionName (or push a v1.0.1 tag to GitHub).\n• Keep the same signing keystore (DEBUG_KEYSTORE_BASE64 / UPLOAD_KEYSTORE_BASE64) so updates install smoothly over existing data.",
-                    fontSize = 11.sp,
-                    color = StudioTextSecondary,
-                    modifier = Modifier.padding(12.dp)
                 )
-            }
-        }
-
-        StudioCard(borderColor = StudioCyanLight.copy(alpha = 0.35f)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.AutoAwesome,
-                        contentDescription = null,
-                        tint = StudioCyanLight,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Firebase AI Logic & App Check",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Color.White
-                    )
-                }
-                Surface(
-                    color = StudioEmerald.copy(alpha = 0.18f),
-                    shape = CircleShape,
-                    border = BorderStroke(1.dp, StudioEmerald.copy(alpha = 0.4f))
-                ) {
-                    Text(
-                        text = "Connected",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = StudioEmerald,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Surface(
-                color = StudioBgDeep,
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, StudioBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.VerifiedUser,
-                        contentDescription = null,
-                        tint = StudioPurple,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = "Powered securely by Gemini via Firebase AI Logic with App Check attestation. No manual API key entry required.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = StudioTextSecondary
-                    )
+                if (hasSavedKey || geminiApiKeyInput.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = onClearGeminiKey,
+                        border = BorderStroke(1.dp, StudioRose.copy(alpha = 0.5f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFDA4AF)),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .heightIn(min = 50.dp)
+                            .testTag("clear_gemini_key_button")
+                    ) {
+                        Text("Clear", style = MaterialTheme.typography.labelLarge)
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SocialCircleButton(
+    contentDescription: String,
+    testTag: String,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = StudioBgDeep,
+        border = BorderStroke(1.dp, StudioBorder),
+        modifier = Modifier
+            .size(54.dp)
+            .semantics { this.contentDescription = contentDescription }
+            .testTag(testTag)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun FacebookBrandIcon(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        drawCircle(color = Color(0xFF1877F2))
+        val fPath = Path().apply {
+            moveTo(w * 0.58f, h * 0.88f)
+            lineTo(w * 0.58f, h * 0.54f)
+            lineTo(w * 0.70f, h * 0.54f)
+            lineTo(w * 0.72f, h * 0.40f)
+            lineTo(w * 0.58f, h * 0.40f)
+            lineTo(w * 0.58f, h * 0.32f)
+            cubicTo(w * 0.58f, h * 0.27f, w * 0.60f, h * 0.24f, w * 0.66f, h * 0.24f)
+            lineTo(w * 0.73f, h * 0.24f)
+            lineTo(w * 0.73f, h * 0.13f)
+            cubicTo(w * 0.69f, h * 0.12f, w * 0.64f, h * 0.12f, w * 0.59f, h * 0.12f)
+            cubicTo(w * 0.47f, h * 0.12f, w * 0.43f, h * 0.19f, w * 0.43f, h * 0.30f)
+            lineTo(w * 0.43f, h * 0.40f)
+            lineTo(w * 0.32f, h * 0.40f)
+            lineTo(w * 0.32f, h * 0.54f)
+            lineTo(w * 0.43f, h * 0.54f)
+            lineTo(w * 0.43f, h * 0.88f)
+            close()
+        }
+        drawPath(path = fPath, color = Color.White)
+    }
+}
+
+@Composable
+private fun YouTubeBrandIcon(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val boxTop = h * 0.16f
+        val boxHeight = h * 0.68f
+        drawRoundRect(
+            color = Color(0xFFFF0000),
+            topLeft = Offset(0f, boxTop),
+            size = Size(w, boxHeight),
+            cornerRadius = CornerRadius(w * 0.22f, w * 0.22f)
+        )
+        val playPath = Path().apply {
+            moveTo(w * 0.40f, h * 0.34f)
+            lineTo(w * 0.40f, h * 0.66f)
+            lineTo(w * 0.68f, h * 0.50f)
+            close()
+        }
+        drawPath(path = playPath, color = Color.White)
+    }
+}
+
+@Composable
+private fun MessengerBrandIcon(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        drawOval(
+            color = Color(0xFF0084FF),
+            topLeft = Offset(w * 0.04f, h * 0.04f),
+            size = Size(w * 0.92f, h * 0.84f)
+        )
+        val tail = Path().apply {
+            moveTo(w * 0.22f, h * 0.74f)
+            lineTo(w * 0.18f, h * 0.96f)
+            lineTo(w * 0.38f, h * 0.84f)
+            close()
+        }
+        drawPath(path = tail, color = Color(0xFF0084FF))
+        val bolt = Path().apply {
+            moveTo(w * 0.23f, h * 0.56f)
+            lineTo(w * 0.46f, h * 0.34f)
+            lineTo(w * 0.57f, h * 0.46f)
+            lineTo(w * 0.77f, h * 0.34f)
+            lineTo(w * 0.54f, h * 0.56f)
+            lineTo(w * 0.43f, h * 0.44f)
+            close()
+        }
+        drawPath(path = bolt, color = Color.White)
     }
 }

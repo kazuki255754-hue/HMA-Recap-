@@ -45,7 +45,7 @@ class ExampleRobolectricTest {
   @Test
   fun `step3 strings and srt generation work cleanly`() {
     val myLabels = StudioStrings.forLanguage(AppLanguage.MY)
-    assertTrue(myLabels.step3Heading.contains("မူရင်းစာသား"))
+    assertTrue(myLabels.btnExtractTranslate.contains("မူရင်းစာသား"))
     val srt = VideoStudioEngine.buildSrtContent(
       listOf(
         ScenePart(id = 1, startSec = 0L, endSec = 20L, originalText = "Hello", burmeseText = "မင်္ဂလာပါ")
@@ -217,17 +217,30 @@ class ExampleRobolectricTest {
     """.trimIndent()
     val (updated, matchedCount) = StudioViewModel.parseBulkTranslationPayload(pasted, scenes)
     assertEquals(2, matchedCount)
+    assertEquals("", updated[0].originalText)
+    assertEquals("", updated[1].originalText)
     assertEquals("သူတို့ ဂိတ်တံခါးဆီ ရောက်လာကြတယ်။", updated[0].burmeseText)
     assertEquals("မုန်တိုင်းက ရုတ်တရက် စတင်လာခဲ့တယ်။", updated[1].burmeseText)
+
+    val unbracketed = """
+      Part 1: ဂိတ်တံခါးဆီ ရောက်လာတယ်။
+      Part 2: မုန်တိုင်း စတင်လာတယ်။
+    """.trimIndent()
+    val (updated2, matched2) = StudioViewModel.parseBulkTranslationPayload(unbracketed, scenes)
+    assertEquals(2, matched2)
+    assertEquals("", updated2[0].originalText)
+    assertEquals("", updated2[1].originalText)
+    assertEquals("ဂိတ်တံခါးဆီ ရောက်လာတယ်။", updated2[0].burmeseText)
+    assertEquals("မုန်တိုင်း စတင်လာတယ်။", updated2[1].burmeseText)
   }
 
   @Test
   fun `voice catalog keeps distinct Gemini voice IDs and separated male vs female fallback pitches`() {
     val males = StudioVoiceCatalog.filter { it.gender == VoiceGender.MALE }
     val females = StudioVoiceCatalog.filter { it.gender == VoiceGender.FEMALE }
-    assertEquals(3, males.size)
+    assertEquals(6, males.size)
     assertEquals(3, females.size)
-    assertEquals(6, StudioVoiceCatalog.map { it.id }.distinct().size)
+    assertEquals(9, StudioVoiceCatalog.map { it.id }.distinct().size)
     val maxMaleFallbackPitch = males.maxOf { it.fallbackPitch }
     val minFemaleFallbackPitch = females.minOf { it.fallbackPitch }
     assertTrue(

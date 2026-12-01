@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -118,44 +119,9 @@ fun StudioStep4Screen(
     StudioCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = labels.step4Heading,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Color.White,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    Surface(
-                        color = StudioCyan.copy(alpha = 0.16f),
-                        shape = CircleShape,
-                        border = BorderStroke(1.dp, StudioCyanLight.copy(alpha = 0.35f))
-                    ) {
-                        Text(
-                            text = "${state.dubbedParts.size}/${state.scenes.size}",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = StudioCyanLight,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "${state.selectedVoice.label} • ${state.audioMixSettings.summaryText()}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = StudioCyanLight,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Spacer(modifier = Modifier.width(8.dp))
             OutlinedButton(
                 onClick = onBackToStep3,
                 border = BorderStroke(1.dp, StudioBorder),
@@ -232,14 +198,6 @@ fun StudioStep4Screen(
                         text = labels.btnDubAllParts,
                         style = MaterialTheme.typography.labelLarge,
                         color = Color.White,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = labels.btnDubAllPartsDesc,
-                        fontSize = 11.sp,
-                        color = StudioCyanLight,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -660,9 +618,10 @@ fun StudioStep4Screen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            val step5Locked = state.maxUnlockedStep < 5
             OutlinedButton(
                 onClick = onNextStep5,
-                border = BorderStroke(1.dp, StudioBorder),
+                border = BorderStroke(1.dp, if (step5Locked) Color(0xFF334155) else StudioBorder),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .weight(1f)
@@ -672,15 +631,15 @@ fun StudioStep4Screen(
                 Text(
                     text = labels.ctaNextStep5,
                     style = MaterialTheme.typography.labelMedium,
-                    color = Color.White,
+                    color = if (step5Locked) StudioTextSecondary else Color.White,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(modifier = Modifier.width(4.dp))
                 Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                    imageVector = if (step5Locked) Icons.Filled.Lock else Icons.AutoMirrored.Filled.ArrowForward,
                     contentDescription = null,
-                    tint = Color.White,
+                    tint = if (step5Locked) StudioTextSecondary else Color.White,
                     modifier = Modifier.size(16.dp)
                 )
             }

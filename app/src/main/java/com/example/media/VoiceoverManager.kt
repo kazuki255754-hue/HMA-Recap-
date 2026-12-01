@@ -8,6 +8,7 @@ import android.media.MediaPlayer
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.util.Base64
 import android.util.Log
 import com.example.ensureFirebaseInitialized
 import com.example.model.AudioMixSettings
@@ -31,11 +32,15 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
@@ -52,12 +57,14 @@ private const val MASTER_SAMPLE_RATE = 24000
 data class VoiceSynthesisResult(
     val file: File?,
     val usedGeminiAi: Boolean,
+    val usedMaleDspShift: Boolean = false,
     val failureReason: String? = null
 )
 
 data class VoicePreviewResult(
     val played: Boolean,
     val usedGeminiAi: Boolean,
+    val usedMaleDspShift: Boolean = false,
     val failureReason: String? = null
 )
 
@@ -72,6 +79,13 @@ class VoiceoverManager(context: Context) {
 
     private var activeMediaPlayer: MediaPlayer? = null
     private val ttsModels = ConcurrentHashMap<String, GenerativeModel>()
+
+    @Volatile
+    private var customApiKey: String = ""
+
+    fun setCustomApiKey(apiKey: String) {
+        customApiKey = apiKey.trim()
+    }
 
     init {
         tts = TextToSpeech(appContext) { status ->
@@ -112,19 +126,24 @@ class VoiceoverManager(context: Context) {
         return withTimeoutOrNull(2500L) { ttsInitDeferred.await() } ?: false
     }
 
-    private fun configureLocalTtsPersona(engine: TextToSpeech, persona: VoicePersona, rate: Float) {
+    private fun configureLocalTtsPersona(
+        engine: TextToSpeech,
+        persona: VoicePersona,
+        rate: Float,
+        forFileSynthesis: Boolean
+    ): Boolean {
         engine.setSpeechRate(rate.coerceIn(0.70f, 1.65f))
         var matchedGenderVoice = false
+        val wantMale = persona.gender == VoiceGender.MALE
         try {
             val voices = engine.voices
             if (voices != null) {
                 val burmeseVoices = voices.filter { it.locale.language.equals("my", ignoreCase = true) }
                 val candidates = burmeseVoices.ifEmpty { voices.toList() }
-                val wantMale = persona.gender == VoiceGender.MALE
                 val matched = candidates.firstOrNull { v ->
                     val name = v.name.lowercase(Locale.US)
                     if (wantMale) {
-                        name.contains("male") && !name.contains("female") ||
+                        (name.contains("male") && !name.contains("female")) ||
                             name.contains("#male") || name.contains("-m-") || name.endsWith("_m") || name.endsWith("-m")
                     } else {
                         name.contains("female") || name.contains("#female") ||
@@ -142,10 +161,16 @@ class VoiceoverManager(context: Context) {
         }
 
         // Most Android phones only ship a single female Burmese voice (`my-mm`).
-        // When no dedicated male engine voice exists, apply `fallbackPitch` (0.66-0.74x for Male vs 1.06-1.22x for Female)
-        // so Male and Female presets stay audibly distinct even in offline fallback mode.
-        val effectivePitch = if (matchedGenderVoice) persona.pitch else persona.fallbackPitch
+        // For WAV file synthesis of Male presets when no native male TTS voice is installed,
+        // synthesize clean neutral pitch (1.0f) first, then apply real WSOLA + resample formant/pitch
+        // lowering on the PCM WAV so the output sounds authentically deep and masculine.
+        val effectivePitch = when {
+            forFileSynthesis && wantMale && !matchedGenderVoice -> 1.0f
+            matchedGenderVoice -> persona.pitch
+            else -> persona.fallbackPitch
+        }
         engine.setPitch(effectivePitch.coerceIn(0.62f, 1.55f))
+        return matchedGenderVoice
     }
 
     suspend fun previewVoiceWithAi(
@@ -155,7 +180,7 @@ class VoiceoverManager(context: Context) {
     ): VoicePreviewResult {
         if (text.isBlank()) return VoicePreviewResult(played = false, usedGeminiAi = false, failureReason = "Empty sample text")
         val cacheDir = File(appContext.cacheDir, "voice_previews").apply { mkdirs() }
-        val key = "${persona.id}_${(rate * 100).toInt()}_${text.hashCode()}"
+        val key = "v2_${persona.id}_${(rate * 100).toInt()}_${text.hashCode()}"
         val cachedAiWav = File(cacheDir, "prev_ai_$key.wav")
 
         if (cachedAiWav.exists() && cachedAiWav.length() > 44L) {
@@ -181,6 +206,7 @@ class VoiceoverManager(context: Context) {
                 return VoicePreviewResult(
                     played = played,
                     usedGeminiAi = false,
+                    usedMaleDspShift = synthResult.usedMaleDspShift,
                     failureReason = synthResult.failureReason
                 )
             }
@@ -188,6 +214,7 @@ class VoiceoverManager(context: Context) {
             return VoicePreviewResult(
                 played = played,
                 usedGeminiAi = synthResult.usedGeminiAi,
+                usedMaleDspShift = synthResult.usedMaleDspShift,
                 failureReason = synthResult.failureReason
             )
         }
@@ -208,7 +235,7 @@ class VoiceoverManager(context: Context) {
         val engine = tts ?: return false
         if (!isTtsReady || text.isBlank()) return false
 
-        configureLocalTtsPersona(engine, persona, rate)
+        configureLocalTtsPersona(engine, persona, rate, forFileSynthesis = false)
         val params = Bundle()
         val utteranceId = "preview_${UUID.randomUUID()}"
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
@@ -294,10 +321,11 @@ class VoiceoverManager(context: Context) {
             return VoiceSynthesisResult(file = geminiFile, usedGeminiAi = true, failureReason = null)
         }
 
-        val localFile = synthesizeWithLocalTts(cleanText, persona, rate, outputFile)
+        val (localFile, usedMaleDspShift) = synthesizeWithLocalTts(cleanText, persona, rate, outputFile)
         return VoiceSynthesisResult(
             file = localFile,
             usedGeminiAi = false,
+            usedMaleDspShift = usedMaleDspShift,
             failureReason = geminiErr
         )
     }
@@ -309,36 +337,54 @@ class VoiceoverManager(context: Context) {
         outputFile: File
     ): Pair<File?, String?> = withContext(Dispatchers.IO) {
         try {
-            if (ensureFirebaseInitialized(appContext) == null) {
-                return@withContext null to "FirebaseApp is not initialized"
-            }
+            val activeKey = customApiKey.trim()
             val paceInstruction = when {
                 rate <= 0.88f -> "slow, calm, and deliberate pace"
                 rate >= 1.18f -> "brisk, energetic, and lively pace"
                 else -> "natural, steady movie recap storytelling pace"
             }
+            val genderTimbreInstruction = if (persona.gender == VoiceGender.MALE) {
+                "Speak in a distinctly deep, resonant adult male voice (${persona.voiceStyleHint})"
+            } else {
+                "Speak in a natural adult female voice (${persona.voiceStyleHint})"
+            }
             val prompt = buildString {
-                append("Read aloud ONLY the following Burmese narration text accurately in Burmese ")
-                append("with a ${persona.voiceStyleHint} at a $paceInstruction. ")
+                append("Read aloud ONLY the following Burmese narration text accurately in Burmese. ")
+                append("$genderTimbreInstruction at a $paceInstruction. ")
                 append("Do not add extra commentary or translations.\n\n")
                 append(text)
             }
 
-            val model = getGeminiTtsModel(persona.id)
-            val response = withTimeout(45_000L) {
-                model.generateContent(prompt)
+            val (audioBytes, mime) = if (activeKey.isNotEmpty()) {
+                withTimeout(45_000L) {
+                    synthesizeViaGeminiRestTts(
+                        apiKey = activeKey,
+                        prompt = prompt,
+                        voiceName = persona.id
+                    )
+                }
+            } else {
+                if (ensureFirebaseInitialized(appContext) == null) {
+                    return@withContext null to "FirebaseApp is not initialized"
+                }
+                val model = getGeminiTtsModel(persona.id)
+                val response = withTimeout(45_000L) {
+                    model.generateContent(prompt)
+                }
+                val audioPart = response.inlineDataParts.firstOrNull {
+                    it.mimeType.startsWith("audio/", ignoreCase = true)
+                } ?: response.inlineDataParts.firstOrNull()
+                val bytes = audioPart?.inlineData
+                if (bytes == null || bytes.size <= 44) {
+                    return@withContext null to "Gemini TTS returned empty audio payload"
+                }
+                bytes to audioPart.mimeType.lowercase(Locale.US)
             }
 
-            val audioPart = response.inlineDataParts.firstOrNull {
-                it.mimeType.startsWith("audio/", ignoreCase = true)
-            } ?: response.inlineDataParts.firstOrNull()
-
-            val audioBytes = audioPart?.inlineData
-            if (audioBytes == null || audioBytes.size <= 44) {
+            if (audioBytes.size <= 44) {
                 return@withContext null to "Gemini TTS returned empty audio payload"
             }
 
-            val mime = audioPart.mimeType.lowercase(Locale.US)
             val ok = decodeOrWrapAudioBytesToWav(audioBytes, mime, outputFile)
             if (ok && outputFile.exists() && outputFile.length() > 44L) {
                 outputFile to null
@@ -355,6 +401,94 @@ class VoiceoverManager(context: Context) {
             Log.w(TAG, "Gemini TTS failed for ${persona.id}; falling back to local TTS: $reason")
             null to reason
         }
+    }
+
+    private fun synthesizeViaGeminiRestTts(
+        apiKey: String,
+        prompt: String,
+        voiceName: String
+    ): Pair<ByteArray, String> {
+        val payload = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", prompt))
+                    )
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("responseModalities", JSONArray().put("AUDIO"))
+                    put(
+                        "speechConfig",
+                        JSONObject().put(
+                            "voiceConfig",
+                            JSONObject().put(
+                                "prebuiltVoiceConfig",
+                                JSONObject().put("voiceName", voiceName)
+                            )
+                        )
+                    )
+                }
+            )
+        }.toString()
+
+        val modelCandidates = listOf("gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts")
+        var lastError: Exception? = null
+        for (modelId in modelCandidates) {
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 15_000
+                    readTimeout = 40_000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    setRequestProperty("x-goog-api-key", apiKey)
+                }
+                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                if (code !in 200..299) {
+                    val errMsg = runCatching {
+                        JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
+                    }.getOrDefault("").ifBlank { "Gemini TTS HTTP $code" }
+                    lastError = IllegalStateException(errMsg)
+                    if (code == 404) continue
+                    throw lastError
+                }
+
+                val root = JSONObject(body)
+                val parts = root.optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?: throw IllegalStateException("Gemini TTS returned no parts")
+                for (i in 0 until parts.length()) {
+                    val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
+                    val b64 = inline.optString("data")
+                    val mime = inline.optString("mimeType", "audio/pcm").lowercase(Locale.US)
+                    if (b64.isNotBlank()) {
+                        return Base64.decode(b64, Base64.DEFAULT) to mime
+                    }
+                }
+                throw IllegalStateException("Gemini TTS returned empty audio payload")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (e.message?.contains("404") != true) break
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        throw lastError ?: IllegalStateException("Gemini TTS request failed")
     }
 
     private fun decodeOrWrapAudioBytesToWav(
@@ -506,52 +640,76 @@ class VoiceoverManager(context: Context) {
         persona: VoicePersona,
         rate: Float,
         outputFile: File
-    ): File? = ttsMutex.withLock {
-        val ready = awaitLocalTtsReady()
-        val engine = tts ?: return@withLock null
-        if (!ready || text.isBlank()) return@withLock null
+    ): Pair<File?, Boolean> {
+        var matchedGenderVoice = false
+        val synthesizedFile = ttsMutex.withLock<File?> {
+            val ready = awaitLocalTtsReady()
+            val engine = tts ?: return@withLock null
+            if (!ready || text.isBlank()) return@withLock null
 
-        configureLocalTtsPersona(engine, persona, rate)
+            matchedGenderVoice = configureLocalTtsPersona(
+                engine = engine,
+                persona = persona,
+                rate = rate,
+                forFileSynthesis = true
+            )
 
-        withTimeoutOrNull(25_000L) {
-            suspendCancellableCoroutine { continuation ->
-                val utteranceId = "export_${UUID.randomUUID()}"
-                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(id: String?) {}
-                    override fun onDone(id: String?) {
-                        if (id == utteranceId && continuation.isActive) {
-                            continuation.resume(if (outputFile.exists() && outputFile.length() > 44L) outputFile else null)
+            withTimeoutOrNull(25_000L) {
+                suspendCancellableCoroutine<File?> { continuation ->
+                    val utteranceId = "export_${UUID.randomUUID()}"
+                    engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(id: String?) {}
+                        override fun onDone(id: String?) {
+                            if (id == utteranceId && continuation.isActive) {
+                                continuation.resume(if (outputFile.exists() && outputFile.length() > 44L) outputFile else null)
+                            }
                         }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(id: String?) {
+                            if (id == utteranceId && continuation.isActive) {
+                                continuation.resume(null)
+                            }
+                        }
+
+                        override fun onError(id: String?, errorCode: Int) {
+                            if (id == utteranceId && continuation.isActive) {
+                                continuation.resume(null)
+                            }
+                        }
+                    })
+
+                    val params = Bundle()
+                    val result = engine.synthesizeToFile(text, params, outputFile, utteranceId)
+                    if (result != TextToSpeech.SUCCESS && continuation.isActive) {
+                        continuation.resume(null)
                     }
 
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(id: String?) {
-                        if (id == utteranceId && continuation.isActive) {
-                            continuation.resume(null)
+                    continuation.invokeOnCancellation {
+                        try {
+                            engine.stop()
+                        } catch (_: Exception) {
                         }
-                    }
-
-                    override fun onError(id: String?, errorCode: Int) {
-                        if (id == utteranceId && continuation.isActive) {
-                            continuation.resume(null)
-                        }
-                    }
-                })
-
-                val params = Bundle()
-                val result = engine.synthesizeToFile(text, params, outputFile, utteranceId)
-                if (result != TextToSpeech.SUCCESS && continuation.isActive) {
-                    continuation.resume(null)
-                }
-
-                continuation.invokeOnCancellation {
-                    try {
-                        engine.stop()
-                    } catch (_: Exception) {
                     }
                 }
             }
+        } ?: return null to false
+
+        if (persona.gender == VoiceGender.MALE && !matchedGenderVoice) {
+            val shifted = applyMaleFormantPitchShiftToWav(synthesizedFile, persona.fallbackPitch)
+            return synthesizedFile to shifted
         }
+        return synthesizedFile to false
+    }
+
+    private suspend fun applyMaleFormantPitchShiftToWav(file: File, shiftFactor: Float): Boolean = withContext(Dispatchers.IO) {
+        if (!file.exists() || file.length() <= 44L) return@withContext false
+        val mono = readWavAsMonoResampledFloat(file, MASTER_SAMPLE_RATE)
+        if (mono.size < 256) return@withContext false
+        val shifted = shiftPitchAndFormantsMono(mono, MASTER_SAMPLE_RATE, shiftFactor)
+        if (shifted.isEmpty()) return@withContext false
+        writeWavFromFloats(file, shifted, MASTER_SAMPLE_RATE)
+        true
     }
 
     /**
@@ -891,6 +1049,138 @@ class VoiceoverManager(context: Context) {
         } finally {
             tts = null
             isTtsReady = false
+        }
+    }
+
+    companion object {
+        /**
+         * Shifts both fundamental pitch and vocal-tract formants downward by [shiftFactor]
+         * (e.g., 0.68f for deep baritone male) while preserving exact speaking duration via WSOLA.
+         */
+        internal fun shiftPitchAndFormantsMono(
+            input: FloatArray,
+            sampleRate: Int,
+            shiftFactor: Float
+        ): FloatArray {
+            if (input.size < 256 || sampleRate <= 0) return input
+            val safeShift = shiftFactor.coerceIn(0.60f, 0.92f)
+
+            val stretchedLen = (input.size / safeShift.toDouble()).toInt().coerceAtLeast(input.size)
+            val pitched = FloatArray(stretchedLen) { i ->
+                val srcPos = i * safeShift.toDouble()
+                val idx0 = srcPos.toInt().coerceIn(0, input.lastIndex)
+                val idx1 = (idx0 + 1).coerceAtMost(input.lastIndex)
+                val frac = (srcPos - idx0).toFloat()
+                input[idx0] * (1f - frac) + input[idx1] * frac
+            }
+
+            val compressed = wsolaTimeCompress(pitched, input.size, sampleRate)
+            return applyBaritoneWarmthFilter(compressed, sampleRate)
+        }
+
+        private fun wsolaTimeCompress(
+            input: FloatArray,
+            targetLength: Int,
+            sampleRate: Int
+        ): FloatArray {
+            val rawWin = (sampleRate * 0.040f).toInt().coerceIn(256, 2048)
+            val winSize = rawWin and 1.inv() // even size for symmetric 50% Hann overlap
+            val synHop = winSize / 2
+            if (input.size <= targetLength || input.size <= winSize + synHop || targetLength <= winSize) {
+                return if (input.size >= targetLength) input.copyOf(targetLength) else input
+            }
+
+            val maxLag = (sampleRate * 0.010f).toInt().coerceIn(16, synHop)
+            val hann = FloatArray(winSize) { i ->
+                (0.5 * (1.0 - kotlin.math.cos(2.0 * Math.PI * i / (winSize - 1)))).toFloat()
+            }
+
+            val out = FloatArray(targetLength)
+            val weightSum = FloatArray(targetLength)
+
+            // Seed first grain at 0
+            for (i in 0 until minOf(winSize, targetLength)) {
+                val w = hann[i]
+                out[i] += input[i] * w
+                weightSum[i] += w
+            }
+
+            var prevInPos = 0
+            var outPos = synHop
+            val stepRatio = (input.size - winSize).toDouble() / (targetLength - winSize).coerceAtLeast(1).toDouble()
+
+            while (outPos < targetLength) {
+                val nomInPos = (outPos * stepRatio).toInt().coerceIn(0, input.size - winSize)
+                val naturalPos = (prevInPos + synHop).coerceIn(0, input.size - synHop)
+
+                var natEnergy = 0.0
+                var k = 0
+                while (k < synHop) {
+                    val v = input[naturalPos + k].toDouble()
+                    natEnergy += v * v
+                    k += 2
+                }
+
+                val bestInPos = if (natEnergy < 1e-5) {
+                    nomInPos
+                } else {
+                    val minCand = (nomInPos - maxLag).coerceAtLeast(0)
+                    val maxCand = (nomInPos + maxLag).coerceAtMost(input.size - winSize)
+                    var bestPos = nomInPos
+                    var bestScore = Double.NEGATIVE_INFINITY
+                    var cand = minCand
+                    while (cand <= maxCand) {
+                        var dot = 0.0
+                        var candEnergy = 0.0
+                        var j = 0
+                        while (j < synHop) {
+                            val a = input[naturalPos + j].toDouble()
+                            val b = input[cand + j].toDouble()
+                            dot += a * b
+                            candEnergy += b * b
+                            j += 2
+                        }
+                        val score = if (candEnergy > 1e-7) dot / sqrt(candEnergy) else 0.0
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestPos = cand
+                        }
+                        cand += 2
+                    }
+                    bestPos
+                }
+
+                val len = minOf(winSize, targetLength - outPos, input.size - bestInPos)
+                for (i in 0 until len) {
+                    val w = hann[i]
+                    out[outPos + i] += input[bestInPos + i] * w
+                    weightSum[outPos + i] += w
+                }
+                prevInPos = bestInPos
+                outPos += synHop
+            }
+
+            for (i in out.indices) {
+                if (weightSum[i] > 1e-4f) {
+                    out[i] /= weightSum[i]
+                }
+            }
+            return out
+        }
+
+        private fun applyBaritoneWarmthFilter(pcm: FloatArray, sampleRate: Int): FloatArray {
+            if (pcm.isEmpty()) return pcm
+            val alphaLow = ((2.0 * Math.PI * 240.0) / sampleRate).coerceIn(0.01, 0.35).toFloat()
+            val alphaHigh = ((2.0 * Math.PI * 5200.0) / sampleRate).coerceIn(0.25, 0.92).toFloat()
+            var lp = 0f
+            var smoothed = 0f
+            return FloatArray(pcm.size) { i ->
+                val x = pcm[i]
+                lp += alphaLow * (x - lp)
+                val warm = x + 0.28f * lp
+                smoothed += alphaHigh * (warm - smoothed)
+                if (abs(smoothed) > 0.88f) tanh(smoothed.toDouble()).toFloat() * 0.95f else smoothed
+            }
         }
     }
 }

@@ -9,7 +9,6 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
-import com.example.BuildConfig
 import com.example.data.ai.RecapAiRepository
 import com.example.data.local.AppDatabase
 import com.example.data.local.ExportHistoryEntity
@@ -26,7 +25,6 @@ import com.example.media.VoiceoverManager
 import com.example.model.AiUiState
 import com.example.model.AppLanguage
 import com.example.model.AppTab
-import com.example.model.AppUpdateUiState
 import com.example.model.AspectPreset
 import com.example.model.AudioMixSettings
 import com.example.model.AudioTranslateUiState
@@ -43,7 +41,6 @@ import com.example.model.TimeRangeMs
 import com.example.model.VoiceGender
 import com.example.model.VoicePersona
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -60,11 +57,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -106,6 +99,7 @@ data class StudioUiState(
     val parallelWorkers: Int = 3,
     val copyPromptSynced: Boolean = false,
     val pasteTranslationSynced: Boolean = false,
+    val step3ScriptConfirmed: Boolean = false,
     val retranscribingPartId: Int? = null,
     val audioTranslateState: AudioTranslateUiState = AudioTranslateUiState.Idle,
     val dubbingState: DubbingUiState = DubbingUiState.Idle,
@@ -121,9 +115,12 @@ data class StudioUiState(
     val activeStep5PreviewPartNum: Int? = null,
     val showRenderCompletedModal: Boolean = false,
     val lastSavedMoviesUri: String = "",
-    val githubRepoSlug: String = "",
-    val updateState: AppUpdateUiState = AppUpdateUiState.Idle
-)
+    val geminiApiKeyInput: String = "",
+    val savedGeminiApiKey: String = ""
+) {
+    val maxUnlockedStep: Int
+        get() = StudioViewModel.computeMaxUnlockedStep(this)
+}
 
 @androidx.annotation.OptIn(UnstableApi::class)
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
@@ -175,12 +172,27 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch {
-            prefsRepo.githubRepoFlow.collect { slug ->
+            prefsRepo.geminiApiKeyFlow.collect { key ->
+                val cleanKey = key.trim()
+                aiRepo.setCustomApiKey(cleanKey)
+                voiceoverManager.setCustomApiKey(cleanKey)
                 _uiState.update { current ->
-                    if (current.githubRepoSlug.isBlank() && slug.isNotBlank()) {
-                        current.copy(githubRepoSlug = slug)
-                    } else {
-                        current
+                    current.copy(
+                        savedGeminiApiKey = cleanKey,
+                        geminiApiKeyInput = if (current.geminiApiKeyInput.isBlank() || current.geminiApiKeyInput == current.savedGeminiApiKey) {
+                            cleanKey
+                        } else {
+                            current.geminiApiKeyInput
+                        }
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            prefsRepo.selectedVoiceIdFlow.collect { voiceId ->
+                if (voiceId.isNotBlank()) {
+                    StudioVoiceCatalog.firstOrNull { it.id == voiceId }?.let { matched ->
+                        _uiState.update { it.copy(selectedVoice = matched) }
                     }
                 }
             }
@@ -287,6 +299,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setStudioStep(step: Int) {
         val clamped = step.coerceIn(1, 5)
+        val state = _uiState.value
+        val maxUnlocked = state.maxUnlockedStep
+        if (clamped > maxUnlocked) {
+            emitToast(stepLockMessage(maxUnlocked + 1, state.language))
+            return
+        }
         if (clamped != 1 && previewPlayer.isPlaying) {
             previewPlayer.pause()
         }
@@ -357,6 +375,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
             _uiState.update {
                 it.copy(
+                    studioStep = 1,
                     selectedVideoUri = uri,
                     videoName = meta.displayName,
                     videoDurationSec = meta.durationSeconds,
@@ -371,6 +390,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     splitPreviewDurationMs = 0L,
                     copyPromptSynced = false,
                     pasteTranslationSynced = false,
+                    step3ScriptConfirmed = false,
                     retranscribingPartId = null,
                     audioTranslateState = AudioTranslateUiState.Idle,
                     dubbingState = DubbingUiState.Idle,
@@ -423,6 +443,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 activeSplitPreviewPartId = null,
                 copyPromptSynced = false,
                 pasteTranslationSynced = false,
+                step3ScriptConfirmed = false,
                 audioTranslateState = AudioTranslateUiState.Idle,
                 dubbingState = DubbingUiState.Idle,
                 dubbedParts = emptyList(),
@@ -564,6 +585,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 renderState = RenderUiState.Idle
             )
         }
+        viewModelScope.launch {
+            prefsRepo.setSelectedVoiceId(persona.id)
+        }
     }
 
     fun updateVoiceRate(rate: Float) {
@@ -613,6 +637,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 when {
                     res.played && res.usedGeminiAi ->
                         emitToast("Playing Gemini AI Voice: ${state.selectedVoice.label}")
+                    res.played && res.usedMaleDspShift ->
+                        emitToast("Device TTS Male Shifted (${state.selectedVoice.shortBadge}): ${res.failureReason ?: "Offline"}")
                     res.played ->
                         emitToast("Device TTS Fallback (${state.selectedVoice.shortBadge}): ${res.failureReason ?: "Offline"}")
                     else ->
@@ -661,6 +687,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 when {
                     res.played && res.usedGeminiAi ->
                         emitToast("Previewing Part #${part.id} • Gemini AI (${state.selectedVoice.shortBadge})")
+                    res.played && res.usedMaleDspShift ->
+                        emitToast("Previewing Part #${part.id} • Device TTS Male Shifted (${state.selectedVoice.shortBadge})")
                     res.played ->
                         emitToast("Previewing Part #${part.id} • Device TTS Fallback (${state.selectedVoice.shortBadge})")
                     else ->
@@ -739,6 +767,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             state.copy(
                 scenes = updated,
+                step3ScriptConfirmed = true,
                 dubbedParts = emptyList(),
                 perPartRenderPercent = emptyMap(),
                 dubbingState = DubbingUiState.Idle,
@@ -754,6 +783,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             state.copy(
                 scenes = updated,
+                step3ScriptConfirmed = true,
                 dubbedParts = emptyList(),
                 perPartRenderPercent = emptyMap(),
                 dubbingState = DubbingUiState.Idle,
@@ -764,7 +794,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun buildCopyAllPayload(): String {
         val state = _uiState.value
-        _uiState.update { it.copy(copyPromptSynced = true) }
+        _uiState.update { it.copy(copyPromptSynced = true, step3ScriptConfirmed = true) }
         return buildTranslationPromptPayload(state.scenes, state.sourceAudioLanguage)
     }
 
@@ -790,6 +820,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 scenes = updated,
                 pasteTranslationSynced = true,
+                step3ScriptConfirmed = true,
                 dubbedParts = emptyList(),
                 perPartRenderPercent = emptyMap(),
                 activeDubbedPreviewIndex = 0,
@@ -826,6 +857,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         aiState = AiUiState.Loading("1/3 Media3 Transformer scanning audio for ≥3s silent gaps..."),
                         activeSplitPreviewPartId = null,
+                        copyPromptSynced = false,
+                        pasteTranslationSynced = false,
+                        step3ScriptConfirmed = false,
                         audioTranslateState = AudioTranslateUiState.Idle,
                         dubbingState = DubbingUiState.Idle,
                         dubbedParts = emptyList(),
@@ -952,7 +986,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     videoTitle = state.videoName,
                     scenes = currentScenesAfterSplit,
                     sampledFrames = frames,
-                    onBatchCompleted = { batchScripts, _, pct ->
+                    onBatchCompleted = { batchScripts, pct ->
                         val byPartNum = batchScripts.associateBy { it.partNumber }
                         _uiState.update { current ->
                             val updatedScenes = current.scenes.map { existing ->
@@ -1178,9 +1212,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 segmentRepo.updateBatchStatus(
                     projectKey = projectKey,
                     partNumbers = scenesWithAudioPaths.map { it.id },
-                    status = SegmentProcessingStatus.TRANSLATING,
-                    progressPercent = 25,
-                    stageMessage = "Gemini transcribing & translating to Burmese..."
+                    status = SegmentProcessingStatus.EXTRACTING_AUDIO,
+                    progressPercent = 50,
+                    stageMessage = "Transcribing original dialogue..."
                 )
 
                 _uiState.update {
@@ -1188,12 +1222,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         scenes = scenesWithAudioPaths,
                         audioTranslateState = AudioTranslateUiState.Processing(
                             progressPercent = 48,
-                            statusText = "2/2 Gemini (${state.parallelWorkers} Workers • ${state.sourceAudioLanguage.label}) translating ${scenesWithAudioPaths.size} parts..."
+                            statusText = "2/2 Extracting original text (${state.parallelWorkers} Workers • ${state.sourceAudioLanguage.label}) for ${scenesWithAudioPaths.size} parts..."
                         )
                     )
                 }
 
-                val translateResult = aiRepo.transcribeAndTranslateAudioParts(
+                val transcribeResult = aiRepo.transcribeOriginalAudioParts(
                     videoTitle = state.videoName,
                     scenes = scenesWithAudioPaths,
                     audioFilesByPartIndex = extractedMap,
@@ -1209,7 +1243,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 if (matched != null) {
                                     existing.copy(
                                         originalText = matched.originalSummary.takeIf { it.isNotBlank() } ?: existing.originalText,
-                                        burmeseText = matched.burmeseNarration.takeIf { it.isNotBlank() } ?: existing.burmeseText
+                                        burmeseText = ""
                                     )
                                 } else {
                                     existing
@@ -1220,7 +1254,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 audioTranslateState = if (current.audioTranslateState is AudioTranslateUiState.Processing) {
                                     AudioTranslateUiState.Processing(
                                         progressPercent = scaled,
-                                        statusText = "2/2 Transcribing & translating to Burmese ($batchPct%)..."
+                                        statusText = "2/2 Transcribing original dialogue per part ($batchPct%)..."
                                     )
                                 } else {
                                     current.audioTranslateState
@@ -1233,20 +1267,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 partNumbers = batchScripts.map { it.partNumber },
                                 status = SegmentProcessingStatus.TRANSLATING,
                                 progressPercent = 100,
-                                stageMessage = "Burmese script translated"
+                                stageMessage = "Original text extracted (ready to Copy All)"
                             )
                         }
                     }
                 )
 
-                translateResult.onSuccess { translatedParts ->
-                    val byPartNum = translatedParts.associateBy { it.partNumber }
+                transcribeResult.onSuccess { transcribedParts ->
+                    val byPartNum = transcribedParts.associateBy { it.partNumber }
                     val updatedScenes = _uiState.value.scenes.mapIndexed { idx, existing ->
-                        val matched = byPartNum[existing.id] ?: translatedParts.getOrNull(idx)
+                        val matched = byPartNum[existing.id] ?: transcribedParts.getOrNull(idx)
                         val audioPath = extractedMap[idx]?.absolutePath
                         existing.copy(
                             originalText = matched?.originalSummary?.takeIf { it.isNotBlank() } ?: existing.originalText,
-                            burmeseText = matched?.burmeseNarration?.takeIf { it.isNotBlank() } ?: existing.burmeseText,
+                            burmeseText = "",
                             extractedAudioPath = audioPath ?: existing.extractedAudioPath
                         )
                     }
@@ -1255,22 +1289,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         partNumbers = updatedScenes.map { it.id },
                         status = SegmentProcessingStatus.TRANSLATING,
                         progressPercent = 100,
-                        stageMessage = "Burmese translation ready for dubbing"
+                        stageMessage = "Original text ready — Copy All or Paste All"
                     )
 
                     _uiState.update {
                         it.copy(
                             scenes = updatedScenes,
+                            step3ScriptConfirmed = true,
                             audioTranslateState = AudioTranslateUiState.Completed(
                                 partsCount = updatedScenes.size,
                                 extractedCount = extractedMap.size
                             )
                         )
                     }
-                    emitToast("Extracted original text & translated ${updatedScenes.size} × 20s parts to Burmese!")
+                    emitToast("Extracted original text for ${updatedScenes.size} × 20s parts! Ready for Copy All / Paste All.")
                 }.onFailure { err ->
-                    Log.e(TAG, "Step 3 audio translation error", err)
-                    val errMsg = err.localizedMessage ?: "Audio extraction/translation failed."
+                    Log.e(TAG, "Step 3 original audio transcription error", err)
+                    val errMsg = err.localizedMessage ?: "Audio extraction/transcription failed."
                     segmentRepo.updateBatchStatus(
                         projectKey = projectKey,
                         partNumbers = scenesWithAudioPaths.map { it.id },
@@ -1327,9 +1362,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     partNumber = part.id,
                     status = SegmentProcessingStatus.TRANSLATING,
                     progressPercent = 65,
-                    stageMessage = "Re-translating with Gemini..."
+                    stageMessage = "Re-transcribing original audio..."
                 )
-                val result = aiRepo.transcribeSingleAudioPart(
+                val result = aiRepo.transcribeSingleOriginalAudioPart(
                     videoTitle = state.videoName,
                     part = part,
                     audioFile = audioFile,
@@ -1341,23 +1376,27 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         partNumber = part.id,
                         status = SegmentProcessingStatus.TRANSLATING,
                         progressPercent = 100,
-                        stageMessage = "Burmese script re-translated"
+                        stageMessage = "Original text re-transcribed"
                     )
                     _uiState.update { current ->
                         val updated = current.scenes.map { existing ->
                             if (existing.id == part.id) {
                                 existing.copy(
                                     originalText = script.originalSummary.ifBlank { existing.originalText },
-                                    burmeseText = script.burmeseNarration.ifBlank { existing.burmeseText },
+                                    burmeseText = "",
                                     extractedAudioPath = audioFile?.absolutePath ?: existing.extractedAudioPath
                                 )
                             } else {
                                 existing
                             }
                         }
-                        current.copy(scenes = updated, retranscribingPartId = null)
+                        current.copy(
+                            scenes = updated,
+                            step3ScriptConfirmed = true,
+                            retranscribingPartId = null
+                        )
                     }
-                    emitToast("Re-transcribed Part #${part.id}")
+                    emitToast("Re-transcribed original text for Part #${part.id}")
                 }.onFailure { err ->
                     val errMsg = err.localizedMessage ?: "Error"
                     segmentRepo.updateSegmentStatus(
@@ -1806,7 +1845,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
             if (synthRes != null && !synthRes.usedGeminiAi && synthRes.file != null && !notifiedFallback) {
                 notifiedFallback = true
-                emitToast("Gemini AI voice unavailable (${synthRes.failureReason ?: "Offline"}); using Device TTS fallback")
+                val modeNote = if (synthRes.usedMaleDspShift) "Device TTS Male Shifted" else "Device TTS fallback"
+                emitToast("Gemini AI voice unavailable (${synthRes.failureReason ?: "Offline"}); using $modeNote")
             }
             val synthesizedWav = synthRes?.file
 
@@ -2037,99 +2077,35 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun updateGithubRepoSlug(rawInput: String) {
-        _uiState.update { it.copy(githubRepoSlug = rawInput, updateState = AppUpdateUiState.Idle) }
+    fun updateGeminiApiKeyInput(rawInput: String) {
+        _uiState.update { it.copy(geminiApiKeyInput = rawInput) }
     }
 
-    fun checkForAppUpdate() {
-        val cleanSlug = sanitizeGithubRepoSlug(_uiState.value.githubRepoSlug)
-        if (cleanSlug == null) {
-            _uiState.update {
-                it.copy(updateState = AppUpdateUiState.Error("Enter GitHub repository as owner/repo (e.g. username/hma-movie-recap)"))
-            }
-            return
-        }
-
-        _uiState.update { it.copy(githubRepoSlug = cleanSlug, updateState = AppUpdateUiState.Checking) }
+    fun saveGeminiApiKey() {
+        val cleanKey = _uiState.value.geminiApiKeyInput.trim()
         viewModelScope.launch {
-            prefsRepo.setGithubRepo(cleanSlug)
-            val result = withContext(Dispatchers.IO) {
-                fetchLatestGithubRelease(cleanSlug)
-            }
-            _uiState.update { it.copy(updateState = result) }
+            prefsRepo.setGeminiApiKey(cleanKey)
+            aiRepo.setCustomApiKey(cleanKey)
+            voiceoverManager.setCustomApiKey(cleanKey)
+            _uiState.update { it.copy(geminiApiKeyInput = cleanKey, savedGeminiApiKey = cleanKey) }
+            emitToast(
+                if (cleanKey.isNotEmpty()) {
+                    "Gemini API Key saved for app workflow"
+                } else {
+                    "Cleared custom key; using default Firebase AI"
+                }
+            )
         }
     }
 
-    private fun sanitizeGithubRepoSlug(raw: String): String? {
-        val trimmed = raw.trim()
-            .removePrefix("https://github.com/")
-            .removePrefix("http://github.com/")
-            .removePrefix("github.com/")
-            .removeSuffix(".git")
-            .trim('/')
-        val parts = trimmed.split('/').filter { it.isNotBlank() }
-        return if (parts.size >= 2) "${parts[0]}/${parts[1]}" else null
-    }
-
-    private fun fetchLatestGithubRelease(repoSlug: String): AppUpdateUiState {
-        var conn: HttpURLConnection? = null
-        return try {
-            val url = URL("https://api.github.com/repos/$repoSlug/releases/latest")
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 10_000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "HMA-Movie-Recap-Android/${BuildConfig.VERSION_NAME}")
-            }
-            val code = conn.responseCode
-            if (code == 404) {
-                return AppUpdateUiState.Error("No published GitHub Release found yet for $repoSlug. Push a v1.0.1 tag or run the release workflow on GitHub.")
-            }
-            if (code !in 200..299) {
-                return AppUpdateUiState.Error("GitHub returned HTTP $code while checking $repoSlug")
-            }
-
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            val json = JSONObject(body)
-            val tagName = json.optString("tag_name").trim()
-            val htmlUrl = json.optString("html_url").ifBlank { "https://github.com/$repoSlug/releases/latest" }
-            val notes = json.optString("body").trim()
-            val remoteVersion = tagName.removePrefix("v").removePrefix("V").trim()
-            val currentVersion = BuildConfig.VERSION_NAME
-
-            if (remoteVersion.isNotBlank() && isNewerVersion(remoteVersion, currentVersion)) {
-                AppUpdateUiState.UpdateAvailable(
-                    currentVersion = currentVersion,
-                    latestVersion = tagName.ifBlank { remoteVersion },
-                    releaseNotes = notes,
-                    releaseUrl = htmlUrl
-                )
-            } else {
-                AppUpdateUiState.UpToDate(
-                    currentVersion = currentVersion,
-                    latestTag = tagName.ifBlank { currentVersion },
-                    releaseUrl = htmlUrl
-                )
-            }
-        } catch (e: Exception) {
-            AppUpdateUiState.Error("Unable to check GitHub updates: ${e.localizedMessage ?: "Network error"}")
-        } finally {
-            conn?.disconnect()
+    fun clearGeminiApiKey() {
+        viewModelScope.launch {
+            prefsRepo.setGeminiApiKey("")
+            aiRepo.setCustomApiKey("")
+            voiceoverManager.setCustomApiKey("")
+            _uiState.update { it.copy(geminiApiKeyInput = "", savedGeminiApiKey = "") }
+            emitToast("Gemini API Key cleared")
         }
-    }
-
-    private fun isNewerVersion(remote: String, current: String): Boolean {
-        val remoteNums = remote.substringBefore('-').split('.').mapNotNull { it.toIntOrNull() }
-        val currentNums = current.substringBefore('-').split('.').mapNotNull { it.toIntOrNull() }
-        val maxLen = maxOf(remoteNums.size, currentNums.size)
-        for (i in 0 until maxLen) {
-            val r = remoteNums.getOrElse(i) { 0 }
-            val c = currentNums.getOrElse(i) { 0 }
-            if (r > c) return true
-            if (r < c) return false
-        }
-        return false
     }
 
     fun emitToast(message: String) {
@@ -2172,15 +2148,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val trimmed = rawText.trim()
             if (trimmed.isEmpty()) return existingScenes to 0
 
-            val regex = Regex("""\[Part\s*(\d+)[^\]]*\]\s*([\s\S]*?)(?=\[Part\s*\d+|$)""", RegexOption.IGNORE_CASE)
+            val regex = Regex(
+                """(?:^|\n)\s*(?:\*\*|__)?(?:\[Part\s*(\d+)[^\]]*\]|Part\s*#?(\d+)(?:\s*[•\-–|]\s*[\d:.\-–\s]+)?)(?:\*\*|__)?\s*:?[ \t]*([\s\S]*?)(?=(?:\n\s*(?:\*\*|__)?(?:\[Part\s*\d+|Part\s*#?\d+\b))|$)""",
+                RegexOption.IGNORE_CASE
+            )
             val matches = regex.findAll(trimmed).toList()
             val updated = existingScenes.toMutableList()
             var matchedCount = 0
 
             if (matches.isNotEmpty()) {
                 matches.forEachIndexed { idx, match ->
-                    val partNum = match.groupValues[1].toIntOrNull() ?: (idx + 1)
-                    val content = match.groupValues[2]
+                    val partNum = (match.groupValues[1].ifBlank { match.groupValues[2] }).toIntOrNull() ?: (idx + 1)
+                    val content = match.groupValues[3]
                         .trim()
                         .removePrefix("**")
                         .removePrefix(":")
@@ -2198,7 +2177,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 )
                             )
                         }
-                        updated[partNum - 1] = updated[partNum - 1].copy(burmeseText = content)
+                        updated[partNum - 1] = updated[partNum - 1].copy(
+                            originalText = "",
+                            burmeseText = content
+                        )
                         matchedCount++
                     }
                 }
@@ -2215,11 +2197,79 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         )
                     }
-                    updated[idx] = updated[idx].copy(burmeseText = line)
+                    updated[idx] = updated[idx].copy(
+                        originalText = "",
+                        burmeseText = line
+                    )
                     matchedCount++
                 }
             }
             return updated to matchedCount
+        }
+
+        fun computeMaxUnlockedStep(state: StudioUiState): Int =
+            computeMaxUnlockedStep(
+                hasSelectedVideo = state.selectedVideoUri != null,
+                aiState = state.aiState,
+                scenes = state.scenes,
+                step3ScriptConfirmed = state.step3ScriptConfirmed,
+                audioTranslateState = state.audioTranslateState,
+                pasteTranslationSynced = state.pasteTranslationSynced,
+                hasDubbedParts = state.dubbedParts.isNotEmpty(),
+                dubbingState = state.dubbingState,
+                renderState = state.renderState
+            )
+
+        fun computeMaxUnlockedStep(
+            hasSelectedVideo: Boolean,
+            aiState: AiUiState = AiUiState.Idle,
+            scenes: List<ScenePart> = emptyList(),
+            step3ScriptConfirmed: Boolean = false,
+            audioTranslateState: AudioTranslateUiState = AudioTranslateUiState.Idle,
+            pasteTranslationSynced: Boolean = false,
+            hasDubbedParts: Boolean = false,
+            dubbingState: DubbingUiState = DubbingUiState.Idle,
+            renderState: RenderUiState = RenderUiState.Idle
+        ): Int {
+            if (!hasSelectedVideo) return 1
+            val step2Done = aiState is AiUiState.Success ||
+                (aiState !is AiUiState.Loading && scenes.any { !it.splitVideoPath.isNullOrBlank() })
+            if (!step2Done) return 2
+            val step3Done = step3ScriptConfirmed ||
+                audioTranslateState is AudioTranslateUiState.Completed ||
+                pasteTranslationSynced ||
+                scenes.any { !it.extractedAudioPath.isNullOrBlank() }
+            if (!step3Done) return 3
+            val step4Done = hasDubbedParts ||
+                dubbingState is DubbingUiState.Completed ||
+                renderState is RenderUiState.Completed ||
+                renderState is RenderUiState.Rendering
+            return if (step4Done) 5 else 4
+        }
+
+        fun stepLockMessage(requiredNextStep: Int, language: AppLanguage): String {
+            return when (requiredNextStep) {
+                2 -> if (language == AppLanguage.MY) {
+                    "Step 1 တွင် ဗီဒီယို အရင်ရွေးချယ်ထည့်သွင်းပါ။"
+                } else {
+                    "Select a movie video in Step 1 first."
+                }
+                3 -> if (language == AppLanguage.MY) {
+                    "Step 2 တွင် ဗီဒီယိုပိုင်းခြားခြင်း (Silence Cut & 20s Splits) အရင်လုပ်ဆောင်ပါ။"
+                } else {
+                    "Complete Silence Cut & 20s Splits in Step 2 first."
+                }
+                4 -> if (language == AppLanguage.MY) {
+                    "Step 3 တွင် မူရင်းအသံထုတ်ခြင်း သို့မဟုတ် စာသားထည့်သွင်းခြင်း အရင်ပြုလုပ်ပါ။"
+                } else {
+                    "Extract original audio or confirm narration text in Step 3 first."
+                }
+                else -> if (language == AppLanguage.MY) {
+                    "Step 4 တွင် မြန်မာအသံထပ်ခြင်း (Dub All Parts) အရင်လုပ်ဆောင်ပါ။"
+                } else {
+                    "Run Burmese Dubbing in Step 4 first."
+                }
+            }
         }
     }
 }
