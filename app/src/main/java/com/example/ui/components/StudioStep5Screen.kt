@@ -77,6 +77,7 @@ import com.example.ui.theme.StudioRose
 import com.example.ui.theme.StudioTextMuted
 import com.example.ui.theme.StudioTextSecondary
 import com.example.ui.viewmodel.StudioUiState
+import java.util.Locale
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
@@ -156,7 +157,7 @@ fun StudioStep5Screen(
             )
             OverviewStatBox(
                 label = "Burmese AI Voice",
-                value = "${state.selectedVoice.shortBadge} • ${String.format("%.2fx", state.voiceRate)}",
+                value = "${state.selectedVoice.shortBadge} • ${String.format(Locale.US, "%.2fx", state.voiceRate)}",
                 tint = Color(0xFFD8B4FE),
                 modifier = Modifier.weight(1f)
             )

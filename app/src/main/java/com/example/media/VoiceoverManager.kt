@@ -226,7 +226,7 @@ class VoiceoverManager(context: Context) {
         )
     }
 
-    fun speakPreviewFallback(
+    private fun speakPreviewFallback(
         text: String,
         persona: VoicePersona,
         rate: Float

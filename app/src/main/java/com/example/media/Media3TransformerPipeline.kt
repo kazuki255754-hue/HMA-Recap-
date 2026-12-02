@@ -11,6 +11,7 @@ import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.common.util.ExperimentalApi
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
@@ -465,7 +466,7 @@ object Media3TransformerPipeline {
         return Result.success(splitFiles)
     }
 
-    @androidx.annotation.OptIn(UnstableApi::class)
+    @androidx.annotation.OptIn(UnstableApi::class, ExperimentalApi::class)
     private suspend fun splitSingleChunkWithTransformer(
         context: Context,
         sourceUri: Uri,

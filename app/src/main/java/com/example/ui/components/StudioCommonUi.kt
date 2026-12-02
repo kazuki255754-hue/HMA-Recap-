@@ -575,9 +575,9 @@ fun SectionNumberBadge(number: String, tint: Color) {
 fun PartsPaginationBar(
     totalCount: Int,
     currentPage: Int,
+    modifier: Modifier = Modifier,
     pageSize: Int = 10,
-    onPageChange: (Int) -> Unit,
-    modifier: Modifier = Modifier
+    onPageChange: (Int) -> Unit
 ) {
     if (totalCount <= pageSize) return
     val totalPages = ((totalCount + pageSize - 1) / pageSize).coerceAtLeast(1)
