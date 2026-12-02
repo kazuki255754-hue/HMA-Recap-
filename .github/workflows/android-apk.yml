@@ -88,11 +88,18 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '[:space:]' | base64 -d > app/google-services.json
-            echo "Restored app/google-services.json from GitHub Secrets."
+            TRIMMED_GS=$(printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | sed -e 's/^[[:space:]]*//')
+            if [[ "$TRIMMED_GS" == \{* ]]; then
+              printf '%s\n' "$GOOGLE_SERVICES_JSON_BASE64" > app/google-services.json
+              echo "Restored app/google-services.json from raw JSON secret."
+            elif printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '[:space:]' | base64 -d > app/google-services.json 2>/dev/null && [ -s app/google-services.json ]; then
+              echo "Restored app/google-services.json from Base64 GitHub Secret."
+            else
+              rm -f app/google-services.json
+              echo "::warning::GOOGLE_SERVICES_JSON_BASE64 could not be decoded. Continuing Debug APK build without Firebase config."
+            fi
           elif [ ! -f app/google-services.json ]; then
-            echo "::error::app/google-services.json is missing! Push app/google-services.json to the repo or set GOOGLE_SERVICES_JSON_BASE64 secret."
-            exit 1
+            echo "::warning::app/google-services.json is missing. Continuing Debug APK build without Firebase config (add GOOGLE_SERVICES_JSON_BASE64 secret for default Firebase AI, or enter a Gemini API Key in the About tab)."
           fi
 
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
