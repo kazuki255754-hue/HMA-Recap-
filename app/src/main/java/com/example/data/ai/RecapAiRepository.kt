@@ -30,6 +30,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAG = "RecapAiRepository"
@@ -467,7 +468,7 @@ class RecapAiRepository(context: Context) {
         partsArray: JSONArray,
         schemaJson: JSONObject
     ): String = withContext(Dispatchers.IO) {
-        val modelCandidates = listOf("gemini-2.5-flash", "gemini-2.5-flash-lite")
+        val modelCandidates = listOf("gemini-3.8-flash", "gemini-3.5-flash-lite")
         var lastError: Exception? = null
         val payload = JSONObject().apply {
             put("contents", JSONArray().put(JSONObject().put("parts", partsArray)))
@@ -502,7 +503,7 @@ class RecapAiRepository(context: Context) {
                         JSONObject(rawResponse).optJSONObject("error")?.optString("message").orEmpty()
                     }.getOrDefault("").ifBlank { "Gemini API HTTP $code" }
                     lastError = IllegalStateException(errMsg)
-                    if (code == 404) continue
+                    if (isModelUnavailableError(code, errMsg)) continue
                     throw lastError
                 }
 
@@ -520,12 +521,22 @@ class RecapAiRepository(context: Context) {
                 throw e
             } catch (e: Exception) {
                 lastError = e
-                if (e.message?.contains("404") != true) break
+                if (!isModelUnavailableError(-1, e.message.orEmpty())) break
             } finally {
                 conn?.disconnect()
             }
         }
         throw lastError ?: IllegalStateException("Gemini API request failed.")
+    }
+
+    private fun isModelUnavailableError(code: Int, message: String): Boolean {
+        if (code == 404 || code == 410) return true
+        val lower = message.lowercase(Locale.US)
+        return lower.contains("no longer available") ||
+            lower.contains("not found") ||
+            lower.contains("deprecated") ||
+            lower.contains("not supported for generatecontent") ||
+            lower.contains("unknown model")
     }
 
     private fun bitmapToInlinePart(bitmap: Bitmap): JSONObject {

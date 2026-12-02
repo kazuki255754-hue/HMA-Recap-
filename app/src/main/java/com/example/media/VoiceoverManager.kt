@@ -436,7 +436,11 @@ class VoiceoverManager(context: Context) {
             )
         }.toString()
 
-        val modelCandidates = listOf("gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts")
+        val modelCandidates = listOf(
+            "gemini-3.8-flash-tts",
+            "gemini-3.8-flash-lite-tts",
+            "gemini-3.1-flash-tts-preview"
+        )
         var lastError: Exception? = null
         for (modelId in modelCandidates) {
             var conn: HttpURLConnection? = null
@@ -460,7 +464,7 @@ class VoiceoverManager(context: Context) {
                         JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
                     }.getOrDefault("").ifBlank { "Gemini TTS HTTP $code" }
                     lastError = IllegalStateException(errMsg)
-                    if (code == 404) continue
+                    if (isModelUnavailableError(code, errMsg)) continue
                     throw lastError
                 }
 
@@ -483,12 +487,22 @@ class VoiceoverManager(context: Context) {
                 throw e
             } catch (e: Exception) {
                 lastError = e
-                if (e.message?.contains("404") != true) break
+                if (!isModelUnavailableError(-1, e.message.orEmpty())) break
             } finally {
                 conn?.disconnect()
             }
         }
         throw lastError ?: IllegalStateException("Gemini TTS request failed")
+    }
+
+    private fun isModelUnavailableError(code: Int, message: String): Boolean {
+        if (code == 404 || code == 410) return true
+        val lower = message.lowercase(Locale.US)
+        return lower.contains("no longer available") ||
+            lower.contains("not found") ||
+            lower.contains("deprecated") ||
+            lower.contains("not supported for generatecontent") ||
+            lower.contains("unknown model")
     }
 
     private fun decodeOrWrapAudioBytesToWav(
