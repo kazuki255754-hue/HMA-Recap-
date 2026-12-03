@@ -23,7 +23,6 @@ import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.core.graphics.createBitmap
-import androidx.core.graphics.scale
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
@@ -115,48 +114,6 @@ object VideoStudioEngine {
                 height = height
             )
         }
-
-    suspend fun extractKeyFrames(
-        context: Context,
-        uri: Uri,
-        frameCount: Int = 4
-    ): List<Bitmap> = withContext(Dispatchers.IO) {
-        val frames = mutableListOf<Bitmap>()
-        val retriever = MediaMetadataRetriever()
-        try {
-            retriever.setDataSource(context, uri)
-            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 10_000L
-            val safeDurationUs = (durationMs * 1000L).coerceAtLeast(1_000_000L)
-            val count = frameCount.coerceIn(1, 12)
-            for (i in 0 until count) {
-                val timeUs = ((i + 0.5) / count.toDouble() * safeDurationUs).toLong()
-                val raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                if (raw != null) {
-                    val maxDim = 480f
-                    val scale = minOf(maxDim / raw.width, maxDim / raw.height, 1f)
-                    val scaled = if (scale < 1f) {
-                        raw.scale(
-                            (raw.width * scale).toInt().coerceAtLeast(64),
-                            (raw.height * scale).toInt().coerceAtLeast(64),
-                            true
-                        )
-                    } else {
-                        raw
-                    }
-                    frames.add(scaled)
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed extracting keyframes for Gemini", e)
-        } finally {
-            try {
-                retriever.release()
-            } catch (_: Exception) {
-            }
-        }
-        frames
-    }
 
     suspend fun detectActiveSegmentsAndSplit20s(
         context: Context,

@@ -51,8 +51,3 @@ data class MovieSegmentEntity(
     val stageMessage: String = "",
     val updatedAt: Long = System.currentTimeMillis()
 )
-
-data class SegmentStatusCount(
-    val status: SegmentProcessingStatus,
-    val count: Int
-)

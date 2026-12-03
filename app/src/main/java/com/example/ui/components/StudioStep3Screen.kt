@@ -2,8 +2,6 @@ package com.example.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,7 +13,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -88,7 +85,6 @@ fun StudioStep3Screen(
 ) {
     val isProcessing = state.audioTranslateState is AudioTranslateUiState.Processing
     val hasVideo = state.selectedVideoUri != null
-    val hasAnyScripts = state.scenes.any { it.originalText.isNotBlank() || it.burmeseText.isNotBlank() }
 
     StudioCard {
         Row(
@@ -111,97 +107,25 @@ fun StudioStep3Screen(
             Spacer(modifier = Modifier.height(12.dp))
         }
 
-        // Source Audio Language selector + Parallel Workers speed selector (like reference video)
-        Surface(
-            color = StudioBgDeep,
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, StudioBorder),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = "Source Audio Language",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = StudioTextSecondary
-                )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    SourceAudioLanguage.entries.forEach { lang ->
-                        val active = state.sourceAudioLanguage == lang
-                        Surface(
-                            onClick = { onSelectSourceLanguage(lang) },
-                            shape = CircleShape,
-                            color = if (active) StudioPurple.copy(alpha = 0.28f) else Color(0xFF1E293B),
-                            border = BorderStroke(1.dp, if (active) StudioPurple else StudioBorder),
-                            modifier = Modifier
-                                .heightIn(min = 48.dp)
-                                .testTag("source_lang_${lang.code}")
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    text = lang.label,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (active) Color.White else StudioTextSecondary
-                                )
-                            }
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf(
-                        1 to "1 Worker",
-                        3 to "3 Workers • 3x",
-                        5 to "5 Workers • Fast"
-                    ).forEach { (workers, label) ->
-                        val active = state.parallelWorkers == workers
-                        Surface(
-                            onClick = { onSelectParallelWorkers(workers) },
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (active) StudioCyan.copy(alpha = 0.22f) else Color(0xFF1E293B),
-                            border = BorderStroke(1.dp, if (active) StudioCyanLight else StudioBorder),
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("worker_count_$workers")
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    text = label,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (active) StudioCyanLight else StudioTextSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        Text(
+            text = labels.sec3Title,
+            style = MaterialTheme.typography.titleSmall,
+            color = Color.White
+        )
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Primary Start / Re-Transcribe / Stop Button
+        // Shared Source Audio Language selector + Parallel Workers selector
+        SourceLanguageAndWorkersCard(
+            selectedLanguage = state.sourceAudioLanguage,
+            parallelWorkers = state.parallelWorkers,
+            onSelectSourceLanguage = onSelectSourceLanguage,
+            onSelectParallelWorkers = onSelectParallelWorkers
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Primary Step 3 AI CTA: Convert Step 2 Original Text -> Burmese Voiceover Script
         Surface(
             onClick = {
                 if (isProcessing) {
@@ -265,10 +189,10 @@ fun StudioStep3Screen(
                 Column(modifier = Modifier.weight(1f)) {
                     val runningState = state.audioTranslateState as? AudioTranslateUiState.Processing
                     Text(
-                        text = when {
-                            runningState != null -> "Transcribing (${runningState.progressPercent}%) • Tap to Stop"
-                            hasAnyScripts -> "Re-Transcribe Original Text (${state.parallelWorkers} Workers)"
-                            else -> "${labels.btnExtractTranslate} (${state.parallelWorkers} Workers)"
+                        text = if (runningState != null) {
+                            "Converting to Burmese (${runningState.progressPercent}%) • Tap to Stop"
+                        } else {
+                            "${labels.btnExtractTranslate} (${state.parallelWorkers} Workers)"
                         },
                         style = MaterialTheme.typography.labelLarge,
                         color = Color.White,
@@ -390,6 +314,7 @@ fun StudioStep3Screen(
                     border = BorderStroke(1.dp, StudioEmerald.copy(alpha = 0.35f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
+                    val burmeseCount = state.scenes.count { it.burmeseText.isNotBlank() }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -398,12 +323,12 @@ fun StudioStep3Screen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Matched & Ready (${status.partsCount} Parts)",
+                            text = "Burmese Voiceover Ready ($burmeseCount/${status.partsCount})",
                             style = MaterialTheme.typography.labelMedium,
                             color = StudioEmerald
                         )
                         Text(
-                            text = "${status.extractedCount} WAV Clips",
+                            text = "${status.extractedCount} WAVs",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = StudioCyanLight
@@ -543,8 +468,23 @@ fun StudioStep3Screen(
                                             modifier = Modifier.padding(8.dp),
                                             verticalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
+                                            if (hasBurmese) {
+                                                Text(
+                                                    text = "Burmese Voiceover",
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = StudioEmerald
+                                                )
+                                            } else if (part.originalText.isNotBlank()) {
+                                                Text(
+                                                    text = "Original (Step 2)",
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = StudioCyanLight
+                                                )
+                                            }
                                             Text(
-                                                text = activeScript.ifBlank { "(Ready • Tap Start or Edit)" },
+                                                text = activeScript.ifBlank { "(Ready • Convert to Burmese or Edit)" },
                                                 fontSize = 11.sp,
                                                 color = when {
                                                     hasBurmese -> Color.White
@@ -609,7 +549,7 @@ fun StudioStep3Screen(
                                                     } else {
                                                         Icon(
                                                             imageVector = Icons.Filled.Refresh,
-                                                            contentDescription = "Re-transcribe Part",
+                                                            contentDescription = "Convert Part #${part.id} to Burmese",
                                                             tint = StudioCyanLight,
                                                             modifier = Modifier.size(18.dp)
                                                         )

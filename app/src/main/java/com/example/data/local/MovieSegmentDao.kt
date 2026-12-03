@@ -12,15 +12,6 @@ interface MovieSegmentDao {
     @Query("SELECT * FROM movie_segments WHERE projectKey = :projectKey ORDER BY partNumber ASC")
     fun observeSegmentsForProject(projectKey: String): Flow<List<MovieSegmentEntity>>
 
-    @Query(
-        "SELECT status, COUNT(*) AS count FROM movie_segments " +
-            "WHERE projectKey = :projectKey GROUP BY status"
-    )
-    fun observeStatusCounts(projectKey: String): Flow<List<SegmentStatusCount>>
-
-    @Query("SELECT COUNT(*) FROM movie_segments WHERE projectKey = :projectKey")
-    fun observeTotalCount(projectKey: String): Flow<Int>
-
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(segments: List<MovieSegmentEntity>)
 

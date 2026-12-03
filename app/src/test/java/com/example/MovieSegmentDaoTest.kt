@@ -101,11 +101,6 @@ class MovieSegmentDaoTest {
       stageMessage = "Extracting 16kHz audio track..."
     )
 
-    val counts = dao.observeStatusCounts(projectKey).first().associate { it.status to it.count }
-    assertEquals(1, counts[SegmentProcessingStatus.COMPLETED])
-    assertEquals(1, counts[SegmentProcessingStatus.DUBBING])
-    assertEquals(1, counts[SegmentProcessingStatus.EXTRACTING_AUDIO])
-
     val summary = repo.observeDashboardSummary(projectKey).first()
     assertEquals(3, summary.totalCount)
     assertEquals(1, summary.completedCount)
@@ -126,6 +121,6 @@ class MovieSegmentDaoTest {
     assertEquals(1, afterBatch.completedCount)
 
     repo.clearProject(projectKey)
-    assertEquals(0, dao.observeTotalCount(projectKey).first())
+    assertTrue(repo.observeSegments(projectKey).first().isEmpty())
   }
 }

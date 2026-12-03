@@ -440,6 +440,8 @@ fun HmaRecapApp(
                                             splitPreviewPlayer = studioViewModel.splitPreviewPlayer,
                                             onBackToStep1 = { studioViewModel.setStudioStep(1) },
                                             onGoToStep1 = { studioViewModel.setStudioStep(1) },
+                                            onSelectSourceLanguage = { studioViewModel.setSourceAudioLanguage(it) },
+                                            onSelectParallelWorkers = { studioViewModel.setParallelWorkers(it) },
                                             onRunStep2CutAndNarrate = { studioViewModel.runStep2SilenceCutSplitAndNarration() },
                                             onPreviewSplitPart = { studioViewModel.previewSplitSegmentInStep2(it) },
                                             onScrubSplitPreview = { studioViewModel.scrubSplitPreview(it) },
@@ -634,19 +636,17 @@ fun HmaRecapApp(
             part = activeEditingPart,
             isAudioPreviewLoading = state.isAudioPreviewLoading,
             onPlayOriginalAudio = { studioViewModel.playExtractedOriginalAudio(activeEditingPart) },
-            onPreviewBurmeseVoice = { origDraft, burmeseDraft ->
-                studioViewModel.updateSceneOriginalText(activeEditingPart.id, origDraft)
-                studioViewModel.updateSceneBurmeseText(activeEditingPart.id, burmeseDraft)
+            onPreviewBurmeseVoice = { scriptDraft ->
+                studioViewModel.saveUnifiedPartScript(activeEditingPart.id, scriptDraft)
                 studioViewModel.previewPartBurmeseVoice(
                     activeEditingPart.copy(
-                        originalText = origDraft,
-                        burmeseText = burmeseDraft
+                        originalText = "",
+                        burmeseText = scriptDraft
                     )
                 )
             },
-            onSave = { origDraft, burmeseDraft ->
-                studioViewModel.updateSceneOriginalText(activeEditingPart.id, origDraft)
-                studioViewModel.updateSceneBurmeseText(activeEditingPart.id, burmeseDraft)
+            onSave = { scriptDraft ->
+                studioViewModel.saveUnifiedPartScript(activeEditingPart.id, scriptDraft)
                 studioViewModel.emitToast("Saved Part #${activeEditingPart.id} script")
             },
             onDismiss = { editingPartId = null }

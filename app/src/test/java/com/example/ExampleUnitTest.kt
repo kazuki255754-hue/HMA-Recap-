@@ -57,6 +57,9 @@ class ExampleUnitTest {
     assertEquals("တံခါးနောက်မှာ စောင့်နေပါ။", updated[1].burmeseText)
 
     val myLabels = StudioStrings.forLanguage(AppLanguage.MY)
+    val enLabels = StudioStrings.forLanguage(AppLanguage.EN)
+    assertTrue(myLabels.btnAiStep2Recap.contains("မူရင်းစာသား"))
+    assertTrue(enLabels.btnAiStep2Recap.contains("Original Text"))
     assertTrue(myLabels.btnExtractTranslate.contains("မူရင်းစာသား"))
   }
 
@@ -159,6 +162,36 @@ class ExampleUnitTest {
         hasSelectedVideo = true,
         aiState = AiUiState.Success("Split Ready", "1 Part", "Done"),
         scenes = splitWithAudio
+      )
+    )
+
+    // Step 2 completed with extracted originalText (but blank burmeseText) unlocks Step 3 and keeps Step 4 locked
+    val step2OriginalOnly = listOf(
+      ScenePart(
+        id = 1,
+        startSec = 0L,
+        endSec = 20L,
+        originalText = "We need to run now!",
+        burmeseText = "",
+        splitVideoPath = "/tmp/p1.mp4",
+        extractedAudioPath = "/tmp/a1.wav"
+      )
+    )
+    assertEquals(
+      3,
+      StudioViewModel.computeMaxUnlockedStep(
+        hasSelectedVideo = true,
+        aiState = AiUiState.Success("Split + Original Ready", "1 Part", "Done"),
+        scenes = step2OriginalOnly
+      )
+    )
+    assertEquals(
+      3,
+      StudioViewModel.computeMaxUnlockedStep(
+        hasSelectedVideo = true,
+        aiState = AiUiState.Success("Split + Original Ready", "1 Part", "Done"),
+        scenes = step2OriginalOnly,
+        audioTranslateState = AudioTranslateUiState.Completed(partsCount = 1, extractedCount = 1)
       )
     )
 
@@ -400,5 +433,68 @@ class ExampleUnitTest {
     assertEquals("Nobody moves!", afterComplete[1].originalText)
     assertEquals("အခန်း ၂ မြန်မာစာသား", afterComplete[1].burmeseText)
     assertEquals("/tmp/a2.wav", afterComplete[1].extractedAudioPath)
+  }
+
+  @Test
+  fun step3BurmeseTranslationReplacesOriginalTextAndUpdatesStrings() {
+    val step2Scenes = listOf(
+      ScenePart(
+        id = 1,
+        startSec = 0L,
+        endSec = 20L,
+        originalText = "We need to get out before dawn.",
+        burmeseText = "",
+        splitVideoPath = "/tmp/p1.mp4",
+        extractedAudioPath = "/tmp/a1.wav"
+      ),
+      ScenePart(
+        id = 2,
+        startSec = 20L,
+        endSec = 40L,
+        originalText = "Lock the back door immediately.",
+        burmeseText = "",
+        splitVideoPath = "/tmp/p2.mp4",
+        extractedAudioPath = "/tmp/a2.wav"
+      )
+    )
+
+    // Partial batch preserves unconverted Part 2's originalText while converting Part 1 to Burmese and clearing Part 1's originalText
+    val afterPartialBatch = StudioViewModel.mergeBurmeseTranslationReplacingOriginal(
+      existingScenes = step2Scenes,
+      translatedParts = listOf(
+        GeneratedSceneScript(
+          partNumber = 1,
+          originalSummary = "",
+          burmeseNarration = "မိုးမလင်းခင် ငါတို့ ဒီနေရာက ထွက်သွားဖို့ လိုပြီ။"
+        )
+      ),
+      fallbackByIndex = false
+    )
+    assertEquals("", afterPartialBatch[0].originalText)
+    assertEquals("မိုးမလင်းခင် ငါတို့ ဒီနေရာက ထွက်သွားဖို့ လိုပြီ။", afterPartialBatch[0].burmeseText)
+    assertEquals("Lock the back door immediately.", afterPartialBatch[1].originalText)
+    assertEquals("", afterPartialBatch[1].burmeseText)
+
+    // Completing Part 2 replaces its originalText with burmeseText while preserving media paths
+    val afterAllConverted = StudioViewModel.mergeBurmeseTranslationReplacingOriginal(
+      existingScenes = afterPartialBatch,
+      translatedParts = listOf(
+        GeneratedSceneScript(
+          partNumber = 2,
+          originalSummary = "",
+          burmeseNarration = "နောက်တံခါးကို ချက်ချင်း သော့ခတ်လိုက်ပါ။"
+        )
+      ),
+      fallbackByIndex = false
+    )
+    assertEquals("", afterAllConverted[0].originalText)
+    assertEquals("", afterAllConverted[1].originalText)
+    assertEquals("နောက်တံခါးကို ချက်ချင်း သော့ခတ်လိုက်ပါ။", afterAllConverted[1].burmeseText)
+    assertEquals("/tmp/p2.mp4", afterAllConverted[1].splitVideoPath)
+    assertEquals("/tmp/a2.wav", afterAllConverted[1].extractedAudioPath)
+
+    val myLabels = StudioStrings.forLanguage(AppLanguage.MY)
+    assertTrue(myLabels.sec3Title.contains("မြန်မာ"))
+    assertTrue(myLabels.btnExtractTranslate.contains("မြန်မာအသံစာသား"))
   }
 }

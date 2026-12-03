@@ -856,12 +856,14 @@ fun EditPartScriptDialog(
     part: ScenePart,
     isAudioPreviewLoading: Boolean,
     onPlayOriginalAudio: () -> Unit,
-    onPreviewBurmeseVoice: (originalText: String, burmeseText: String) -> Unit,
-    onSave: (originalText: String, burmeseText: String) -> Unit,
+    onPreviewBurmeseVoice: (scriptText: String) -> Unit,
+    onSave: (scriptText: String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var originalDraft by remember(part.id, part.originalText) { mutableStateOf(part.originalText) }
-    var burmeseDraft by remember(part.id, part.burmeseText) { mutableStateOf(part.burmeseText) }
+    val isCurrentlyBurmese = part.burmeseText.isNotBlank()
+    var scriptDraft by remember(part.id, part.burmeseText, part.originalText) {
+        mutableStateOf(part.burmeseText.ifBlank { part.originalText })
+    }
     val hasExtractedAudio = !part.extractedAudioPath.isNullOrBlank()
 
     Dialog(
@@ -891,9 +893,9 @@ fun EditPartScriptDialog(
                             color = Color.White
                         )
                         Text(
-                            text = "${part.startFormatted} - ${part.endFormatted} (${part.durationSec}s)",
+                            text = "${part.startFormatted} - ${part.endFormatted} (${part.durationSec}s) • ${if (isCurrentlyBurmese) "Burmese Voiceover" else "Original (Step 2)"}",
                             style = MaterialTheme.typography.bodySmall,
-                            color = StudioCyanLight
+                            color = if (isCurrentlyBurmese) StudioEmerald else StudioCyanLight
                         )
                     }
                     IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
@@ -906,32 +908,17 @@ fun EditPartScriptDialog(
                 }
 
                 OutlinedTextField(
-                    value = originalDraft,
-                    onValueChange = { originalDraft = it },
-                    label = { Text("Original Dialogue / Scene Summary", color = StudioTextSecondary) },
-                    placeholder = { Text("Original transcribed dialogue...", color = StudioTextMuted) },
-                    minLines = 2,
-                    maxLines = 4,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = StudioCyanLight,
-                        unfocusedBorderColor = StudioBorder,
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        focusedContainerColor = StudioBgDeep,
-                        unfocusedContainerColor = StudioBgDeep
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("original_text_editor")
-                )
-
-                OutlinedTextField(
-                    value = burmeseDraft,
-                    onValueChange = { burmeseDraft = it },
-                    label = { Text("Burmese Narration (မြန်မာစာသား)", color = StudioCyanLight) },
-                    placeholder = { Text("မြန်မာဘာသာပြန် စာသား...", color = StudioTextMuted) },
-                    minLines = 3,
-                    maxLines = 6,
+                    value = scriptDraft,
+                    onValueChange = { scriptDraft = it },
+                    label = {
+                        Text(
+                            text = "Voiceover Script (မြန်မာအသံစာသား)",
+                            color = if (isCurrentlyBurmese) StudioEmerald else StudioCyanLight
+                        )
+                    },
+                    placeholder = { Text("မြန်မာအသံစာသား ရိုက်ထည့်ပါ...", color = StudioTextMuted) },
+                    minLines = 4,
+                    maxLines = 8,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = StudioPurple,
                         unfocusedBorderColor = StudioPurple.copy(alpha = 0.45f),
@@ -942,7 +929,7 @@ fun EditPartScriptDialog(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("burmese_text_editor")
+                        .testTag("part_script_editor")
                 )
 
                 Row(
@@ -979,8 +966,8 @@ fun EditPartScriptDialog(
                     }
 
                     OutlinedButton(
-                        onClick = { onPreviewBurmeseVoice(originalDraft, burmeseDraft) },
-                        enabled = !isAudioPreviewLoading && (burmeseDraft.isNotBlank() || originalDraft.isNotBlank()),
+                        onClick = { onPreviewBurmeseVoice(scriptDraft) },
+                        enabled = !isAudioPreviewLoading && scriptDraft.isNotBlank(),
                         border = BorderStroke(1.dp, StudioCyanLight.copy(alpha = 0.45f)),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
@@ -1030,7 +1017,7 @@ fun EditPartScriptDialog(
                     GradientPrimaryButton(
                         text = "Save Script",
                         onClick = {
-                            onSave(originalDraft, burmeseDraft)
+                            onSave(scriptDraft)
                             onDismiss()
                         },
                         modifier = Modifier

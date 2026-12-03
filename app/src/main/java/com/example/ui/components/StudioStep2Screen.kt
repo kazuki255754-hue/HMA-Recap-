@@ -63,6 +63,7 @@ import com.example.model.AiUiState
 import com.example.model.AspectPreset
 import com.example.model.LocalizedLabels
 import com.example.model.ScenePart
+import com.example.model.SourceAudioLanguage
 import com.example.model.formatDurationMmSs
 import com.example.ui.theme.StudioBgDeep
 import com.example.ui.theme.StudioBorder
@@ -83,6 +84,8 @@ fun StudioStep2Screen(
     splitPreviewPlayer: Player,
     onBackToStep1: () -> Unit,
     onGoToStep1: () -> Unit,
+    onSelectSourceLanguage: (SourceAudioLanguage) -> Unit,
+    onSelectParallelWorkers: (Int) -> Unit,
     onRunStep2CutAndNarrate: () -> Unit,
     onPreviewSplitPart: (ScenePart) -> Unit,
     onScrubSplitPreview: (Float) -> Unit,
@@ -123,7 +126,16 @@ fun StudioStep2Screen(
             Spacer(modifier = Modifier.height(12.dp))
         }
 
-        // Step 2 AI Button: >=3s Silence Cut + 20s Split + Gemini Smooth Narration
+        SourceLanguageAndWorkersCard(
+            selectedLanguage = state.sourceAudioLanguage,
+            parallelWorkers = state.parallelWorkers,
+            onSelectSourceLanguage = onSelectSourceLanguage,
+            onSelectParallelWorkers = onSelectParallelWorkers
+        )
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Step 2 AI Button: >=3s Silence Cut + 20s Split + WAV Extract + Original Text Transcription
         val isAiLoading = state.aiState is AiUiState.Loading
         val hasVideo = state.selectedVideoUri != null
         Surface(
@@ -170,12 +182,22 @@ fun StudioStep2Screen(
                     }
                 }
                 Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     Text(
                         text = labels.btnAiStep2Recap,
                         style = MaterialTheme.typography.labelLarge,
                         color = Color.White,
                         maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${state.sourceAudioLanguage.label} • ${state.parallelWorkers} Workers • 20s MP4 → WAV → Text",
+                        fontSize = 11.sp,
+                        color = StudioCyanLight,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -416,6 +438,7 @@ fun StudioStep2Screen(
 
             Spacer(modifier = Modifier.height(12.dp))
             val splitReadyCount = state.scenes.count { !it.splitVideoPath.isNullOrBlank() }
+            val wavReadyCount = state.scenes.count { !it.extractedAudioPath.isNullOrBlank() }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -435,7 +458,11 @@ fun StudioStep2Screen(
                     )
                 ) {
                     Text(
-                        text = if (splitReadyCount > 0) "$splitReadyCount/${state.scenes.size} Split MP4" else "${state.scenes.size} Parts",
+                        text = when {
+                            wavReadyCount > 0 -> "$splitReadyCount/${state.scenes.size} MP4 • $wavReadyCount WAV"
+                            splitReadyCount > 0 -> "$splitReadyCount/${state.scenes.size} Split MP4"
+                            else -> "${state.scenes.size} Parts"
+                        },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = if (splitReadyCount > 0) StudioEmerald else StudioCyanLight,
@@ -502,19 +529,34 @@ fun StudioStep2Screen(
                                         }
                                     }
 
-                                    Text(
-                                        text = "${part.startFormatted} - ${part.endFormatted}",
-                                        fontSize = 11.sp,
-                                        color = StudioTextSecondary
-                                    )
+                                    val hasAudio = !part.extractedAudioPath.isNullOrBlank()
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "${part.startFormatted} - ${part.endFormatted}",
+                                            fontSize = 11.sp,
+                                            color = StudioTextSecondary
+                                        )
+                                        if (hasAudio) {
+                                            Text(
+                                                text = "WAV",
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = StudioEmerald
+                                            )
+                                        }
+                                    }
 
-                                    val snippet = part.burmeseText.ifBlank { part.originalText }
+                                    val snippet = part.originalText.ifBlank { part.burmeseText }
                                     if (snippet.isNotBlank()) {
                                         Text(
                                             text = snippet,
                                             fontSize = 11.sp,
                                             color = Color(0xFFE2E8F0),
-                                            maxLines = 2,
+                                            maxLines = 3,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }

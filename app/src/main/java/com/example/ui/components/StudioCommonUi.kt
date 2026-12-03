@@ -5,6 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -65,6 +67,7 @@ import com.example.R
 import com.example.model.BlurMaskConfig
 import com.example.model.BlurMaskStyle
 import com.example.model.LocalizedLabels
+import com.example.model.SourceAudioLanguage
 import com.example.ui.theme.StudioBg
 import com.example.ui.theme.StudioBgDeep
 import com.example.ui.theme.StudioBorder
@@ -739,3 +742,100 @@ fun NoVideoGuardCard(
         }
     }
 }
+
+@Composable
+fun SourceLanguageAndWorkersCard(
+    selectedLanguage: SourceAudioLanguage,
+    parallelWorkers: Int,
+    onSelectSourceLanguage: (SourceAudioLanguage) -> Unit,
+    onSelectParallelWorkers: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = StudioBgDeep,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, StudioBorder),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Source Audio Language",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = StudioTextSecondary
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SourceAudioLanguage.entries.forEach { lang ->
+                    val active = selectedLanguage == lang
+                    Surface(
+                        onClick = { onSelectSourceLanguage(lang) },
+                        shape = CircleShape,
+                        color = if (active) StudioPurple.copy(alpha = 0.28f) else Color(0xFF1E293B),
+                        border = BorderStroke(1.dp, if (active) StudioPurple else StudioBorder),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("source_lang_${lang.code}")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = lang.label,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (active) Color.White else StudioTextSecondary
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf(
+                    1 to "1 Worker",
+                    3 to "3 Workers • 3x",
+                    5 to "5 Workers • Fast"
+                ).forEach { (workers, label) ->
+                    val active = parallelWorkers == workers
+                    Surface(
+                        onClick = { onSelectParallelWorkers(workers) },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (active) StudioCyan.copy(alpha = 0.22f) else Color(0xFF1E293B),
+                        border = BorderStroke(1.dp, if (active) StudioCyanLight else StudioBorder),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("worker_count_$workers")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (active) StudioCyanLight else StudioTextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
