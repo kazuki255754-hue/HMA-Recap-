@@ -22,6 +22,8 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.content.FileProvider
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
@@ -134,8 +136,7 @@ object VideoStudioEngine {
                     val maxDim = 480f
                     val scale = minOf(maxDim / raw.width, maxDim / raw.height, 1f)
                     val scaled = if (scale < 1f) {
-                        Bitmap.createScaledBitmap(
-                            raw,
+                        raw.scale(
                             (raw.width * scale).toInt().coerceAtLeast(64),
                             (raw.height * scale).toInt().coerceAtLeast(64),
                             true
@@ -872,7 +873,7 @@ object VideoStudioEngine {
         height: Int,
         blurConfig: BlurMaskConfig
     ): Bitmap {
-        val bitmap = Bitmap.createBitmap(width.coerceAtLeast(64), height.coerceAtLeast(64), Bitmap.Config.ARGB_8888)
+        val bitmap = createBitmap(width.coerceAtLeast(64), height.coerceAtLeast(64))
         val canvas = Canvas(bitmap)
 
         val bw = width * blurConfig.normalizedWidth()

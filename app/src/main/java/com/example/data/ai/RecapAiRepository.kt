@@ -10,16 +10,25 @@ import com.example.media.SegmentAudioPrepService
 import com.example.model.ScenePart
 import com.example.model.SourceAudioLanguage
 import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -70,14 +79,38 @@ class RecapAiRepository(context: Context) {
         )
     )
 
-    private val structuredModel by lazy {
+    private fun createStructuredModel(
+        modelName: String,
+        level: ThinkingLevel,
+        schema: Schema
+    ): GenerativeModel {
         ensureFirebaseInitialized(appContext)
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+        return Firebase.ai.generativeModel(
+            modelName = modelName,
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
-                responseSchema = recapSchema
+                responseSchema = schema
+                maxOutputTokens = STRUCTURED_MAX_OUTPUT_TOKENS
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = level
+                }
             }
+        )
+    }
+
+    private val structuredModel by lazy {
+        createStructuredModel(
+            modelName = PRIMARY_MODEL,
+            level = thinkingLevelForModel(PRIMARY_MODEL),
+            schema = recapSchema
+        )
+    }
+
+    private val structuredFallbackModel by lazy {
+        createStructuredModel(
+            modelName = FALLBACK_MODEL,
+            level = thinkingLevelForModel(FALLBACK_MODEL),
+            schema = recapSchema
         )
     }
 
@@ -135,8 +168,8 @@ class RecapAiRepository(context: Context) {
                     appendLine(sceneInputBlock)
                 }
 
-                val rawJson = withTimeout(90_000L) {
-                    if (activeKey.isNotEmpty()) {
+                val rawJson = if (activeKey.isNotEmpty()) {
+                    withTimeout(90_000L) {
                         val partsJson = JSONArray().apply {
                             batchFrames.forEach { frame ->
                                 put(bitmapToInlinePart(frame))
@@ -148,19 +181,29 @@ class RecapAiRepository(context: Context) {
                             partsArray = partsJson,
                             schemaJson = buildRecapRestSchema()
                         )
-                    } else {
-                        val response = if (batchFrames.isNotEmpty()) {
-                            structuredModel.generateContent(
+                    }
+                } else {
+                    executeFirebaseWithFallback(structuredModel, structuredFallbackModel) { model ->
+                        val accumulated = StringBuilder()
+                        val flow = if (batchFrames.isNotEmpty()) {
+                            model.generateContentStream(
                                 content {
                                     batchFrames.forEach { frame -> image(frame) }
                                     text(promptText)
                                 }
                             )
                         } else {
-                            structuredModel.generateContent(promptText)
+                            model.generateContentStream(promptText)
                         }
-                        response.text?.trim()
-                            ?: throw IllegalStateException("Gemini returned an empty response on batch ${batchIdx + 1}.")
+                        flow.collect { chunk ->
+                            val delta = chunk.text
+                            if (!delta.isNullOrEmpty()) {
+                                accumulated.append(delta)
+                            }
+                        }
+                        accumulated.toString().trim().ifEmpty {
+                            throw IllegalStateException("Gemini returned an empty response on batch ${batchIdx + 1}.")
+                        }
                     }
                 }
 
@@ -219,13 +262,18 @@ class RecapAiRepository(context: Context) {
     )
 
     private val audioTranscriptionModel by lazy {
-        ensureFirebaseInitialized(appContext)
-        Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
-            generationConfig = generationConfig {
-                responseMimeType = "application/json"
-                responseSchema = audioTranscriptionSchema
-            }
+        createStructuredModel(
+            modelName = PRIMARY_MODEL,
+            level = thinkingLevelForModel(PRIMARY_MODEL),
+            schema = audioTranscriptionSchema
+        )
+    }
+
+    private val audioTranscriptionFallbackModel by lazy {
+        createStructuredModel(
+            modelName = FALLBACK_MODEL,
+            level = thinkingLevelForModel(FALLBACK_MODEL),
+            schema = audioTranscriptionSchema
         )
     }
 
@@ -284,8 +332,8 @@ class RecapAiRepository(context: Context) {
                                 appendLine("If a clip has only music, SFX, or silence with no speech, return a brief bracketed note like '[Music / SFX]' or '[Silent scene]'.")
                             }
 
-                            val rawJson = withTimeout(90_000L) {
-                                if (activeKey.isNotEmpty()) {
+                            val rawJson = if (activeKey.isNotEmpty()) {
+                                withTimeout(90_000L) {
                                     val partsJson = JSONArray().apply {
                                         put(JSONObject().put("text", headerPrompt))
                                         for ((partIndex, part) in batch) {
@@ -321,8 +369,11 @@ class RecapAiRepository(context: Context) {
                                         partsArray = partsJson,
                                         schemaJson = buildAudioTranscriptionRestSchema()
                                     )
-                                } else {
-                                    val response = audioTranscriptionModel.generateContent(
+                                }
+                            } else {
+                                executeFirebaseWithFallback(audioTranscriptionModel, audioTranscriptionFallbackModel) { model ->
+                                    val accumulated = StringBuilder()
+                                    model.generateContentStream(
                                         content {
                                             text(headerPrompt)
                                             for ((partIndex, part) in batch) {
@@ -350,9 +401,15 @@ class RecapAiRepository(context: Context) {
                                                 }
                                             }
                                         }
-                                    )
-                                    response.text?.trim()
-                                        ?: throw IllegalStateException("Gemini returned an empty transcription response on batch ${batchIdx + 1}.")
+                                    ).collect { chunk ->
+                                        val delta = chunk.text
+                                        if (!delta.isNullOrEmpty()) {
+                                            accumulated.append(delta)
+                                        }
+                                    }
+                                    accumulated.toString().trim().ifEmpty {
+                                        throw IllegalStateException("Gemini returned an empty transcription response on batch ${batchIdx + 1}.")
+                                    }
                                 }
                             }
                             val json = JSONObject(rawJson)
@@ -413,8 +470,8 @@ class RecapAiRepository(context: Context) {
                 appendLine("If no speech is audible, return '[Music / SFX]' or '[Silent scene]'.")
             }
 
-            val rawJson = withTimeout(60_000L) {
-                if (activeKey.isNotEmpty()) {
+            val rawJson = if (activeKey.isNotEmpty()) {
+                withTimeout(90_000L) {
                     val partsJson = JSONArray().apply {
                         put(JSONObject().put("text", promptText))
                         if (validAudioFile != null) {
@@ -429,8 +486,11 @@ class RecapAiRepository(context: Context) {
                         partsArray = partsJson,
                         schemaJson = buildAudioTranscriptionRestSchema()
                     )
-                } else {
-                    val response = audioTranscriptionModel.generateContent(
+                }
+            } else {
+                executeFirebaseWithFallback(audioTranscriptionModel, audioTranscriptionFallbackModel) { model ->
+                    val accumulated = StringBuilder()
+                    model.generateContentStream(
                         content {
                             text(promptText)
                             if (validAudioFile != null) {
@@ -440,9 +500,15 @@ class RecapAiRepository(context: Context) {
                                 }
                             }
                         }
-                    )
-                    response.text?.trim()
-                        ?: throw IllegalStateException("Gemini returned an empty response.")
+                    ).collect { chunk ->
+                        val delta = chunk.text
+                        if (!delta.isNullOrEmpty()) {
+                            accumulated.append(delta)
+                        }
+                    }
+                    accumulated.toString().trim().ifEmpty {
+                        throw IllegalStateException("Gemini returned an empty response.")
+                    }
                 }
             }
             val json = JSONObject(rawJson)
@@ -455,6 +521,9 @@ class RecapAiRepository(context: Context) {
                     burmeseNarration = ""
                 )
             )
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Single part transcription timed out for Part #${part.id}", e)
+            Result.failure(IllegalStateException("Transcription timed out for Part #${part.id}. Please try again."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -463,80 +532,142 @@ class RecapAiRepository(context: Context) {
         }
     }
 
+    private suspend fun executeFirebaseWithFallback(
+        primaryModel: GenerativeModel,
+        fallbackModel: GenerativeModel,
+        block: suspend (GenerativeModel) -> String
+    ): String {
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Primary Firebase Gemini model ($PRIMARY_MODEL) timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back to $FALLBACK_MODEL", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) {
+                throw e
+            }
+            Log.w(TAG, "Primary Firebase Gemini model ($PRIMARY_MODEL) hit transient error (${e.message}); falling back to $FALLBACK_MODEL", e)
+        }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
+    }
+
     private suspend fun callGeminiRestJson(
         apiKey: String,
         partsArray: JSONArray,
         schemaJson: JSONObject
     ): String = withContext(Dispatchers.IO) {
-        val modelCandidates = listOf("gemini-3.8-flash", "gemini-3.5-flash-lite")
+        val modelCandidates = listOf(PRIMARY_MODEL, REST_SECONDARY_MODEL, FALLBACK_MODEL)
         var lastError: Exception? = null
-        val payload = JSONObject().apply {
-            put("contents", JSONArray().put(JSONObject().put("parts", partsArray)))
-            put(
-                "generationConfig",
-                JSONObject().apply {
-                    put("responseMimeType", "application/json")
-                    put("responseSchema", schemaJson)
-                }
-            )
-        }.toString()
 
-        for (modelId in modelCandidates) {
-            var conn: HttpURLConnection? = null
-            try {
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
-                conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 20_000
-                    readTimeout = 75_000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                    setRequestProperty("x-goog-api-key", apiKey)
-                }
-                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+        for ((modelIndex, modelId) in modelCandidates.withIndex()) {
+            val payload = JSONObject().apply {
+                put("contents", JSONArray().put(JSONObject().put("parts", partsArray)))
+                put(
+                    "generationConfig",
+                    JSONObject().apply {
+                        put("responseMimeType", "application/json")
+                        put("responseSchema", schemaJson)
+                        put("maxOutputTokens", STRUCTURED_MAX_OUTPUT_TOKENS)
+                        put(
+                            "thinkingConfig",
+                            JSONObject().put("thinkingLevel", thinkingLevelNameForModel(modelId))
+                        )
+                    }
+                )
+            }.toString()
 
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val rawResponse = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                if (code !in 200..299) {
-                    val errMsg = runCatching {
-                        JSONObject(rawResponse).optJSONObject("error")?.optString("message").orEmpty()
-                    }.getOrDefault("").ifBlank { "Gemini API HTTP $code" }
-                    lastError = IllegalStateException(errMsg)
-                    if (isModelUnavailableError(code, errMsg)) continue
-                    throw lastError
-                }
+            val maxAttempts = if (modelIndex == modelCandidates.lastIndex) 2 else 1
+            for (attempt in 1..maxAttempts) {
+                var conn: HttpURLConnection? = null
+                try {
+                    val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
+                    conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 15_000
+                        readTimeout = if (modelIndex == 0) PRIMARY_TIMEOUT_MS.toInt() else FALLBACK_TIMEOUT_MS.toInt()
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                        setRequestProperty("x-goog-api-key", apiKey)
+                    }
+                    conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
 
-                val root = JSONObject(rawResponse)
-                val textOut = root.optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text")
-                    ?.trim()
-                if (!textOut.isNullOrBlank()) return@withContext textOut
-                throw IllegalStateException("Gemini API returned an empty text candidate.")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastError = e
-                if (!isModelUnavailableError(-1, e.message.orEmpty())) break
-            } finally {
-                conn?.disconnect()
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val rawResponse = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    if (code !in 200..299) {
+                        val errMsg = runCatching {
+                            JSONObject(rawResponse).optJSONObject("error")?.optString("message").orEmpty()
+                        }.getOrDefault("").ifBlank { "Gemini API HTTP $code" }
+                        lastError = IllegalStateException(errMsg)
+
+                        if (isNonTransientClientOrAuthError(code, errMsg)) {
+                            throw lastError
+                        }
+                        if (attempt < maxAttempts && isTransientBusyError(code, errMsg)) {
+                            Log.w(TAG, "Model $modelId busy (HTTP $code, attempt $attempt/$maxAttempts); retrying...")
+                            delay(attempt * 1200L)
+                            continue
+                        }
+                        if (isModelUnavailableOrBusyError(code, errMsg) && modelIndex < modelCandidates.lastIndex) {
+                            Log.w(TAG, "Model $modelId unavailable/busy ($errMsg); switching to fallback model...")
+                            break
+                        }
+                        throw lastError
+                    }
+
+                    val root = JSONObject(rawResponse)
+                    val textOut = root.optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?.optJSONObject(0)
+                        ?.optString("text")
+                        ?.trim()
+                    if (!textOut.isNullOrBlank()) return@withContext textOut
+                    throw IllegalStateException("Gemini API returned an empty text candidate.")
+                } catch (e: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    lastError = e
+                    if (modelIndex < modelCandidates.lastIndex) break
+                    throw e
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                    val msg = e.message.orEmpty()
+                    if (isNonTransientClientOrAuthError(-1, msg)) {
+                        throw e
+                    }
+                    if (attempt < maxAttempts && isTransientBusyError(-1, msg)) {
+                        delay(attempt * 1200L)
+                        continue
+                    }
+                    if (isModelUnavailableOrBusyError(-1, msg) && modelIndex < modelCandidates.lastIndex) {
+                        break
+                    }
+                    throw e
+                } finally {
+                    conn?.disconnect()
+                }
             }
         }
         throw lastError ?: IllegalStateException("Gemini API request failed.")
     }
 
-    private fun isModelUnavailableError(code: Int, message: String): Boolean {
-        if (code == 404 || code == 410) return true
-        val lower = message.lowercase(Locale.US)
-        return lower.contains("no longer available") ||
-            lower.contains("not found") ||
-            lower.contains("deprecated") ||
-            lower.contains("not supported for generatecontent") ||
-            lower.contains("unknown model")
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) {
+            return true
+        }
+        val msg = e.message.orEmpty()
+        if (isNonTransientClientOrAuthError(-1, msg)) {
+            return false
+        }
+        if (e is ServerException) {
+            return isTransientBusyError(-1, msg)
+        }
+        return isTransientBusyError(-1, msg) || isModelUnavailableOrBusyError(-1, msg)
     }
 
     private fun bitmapToInlinePart(bitmap: Bitmap): JSONObject {
@@ -616,5 +747,65 @@ class RecapAiRepository(context: Context) {
             }
         )
         put("required", JSONArray().put("parts"))
+    }
+
+    companion object {
+        const val PRIMARY_MODEL = "gemini-4-hydrogen"
+        const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
+        const val REST_SECONDARY_MODEL = "gemini-3.8-flash"
+        const val PRIMARY_TIMEOUT_MS = 25_000L
+        const val FALLBACK_TIMEOUT_MS = 35_000L
+        const val STRUCTURED_MAX_OUTPUT_TOKENS = 8192
+
+        private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
+        private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+        private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+            "high demand",
+            "overloaded",
+            "try again later",
+            "temporarily unavailable",
+            "unavailable",
+            "resource exhausted",
+            "resource_exhausted",
+            "quota",
+            "rate limit",
+            "too many requests",
+            "deadline exceeded"
+        )
+
+        fun thinkingLevelNameForModel(modelId: String): String =
+            if (modelId.equals(FALLBACK_MODEL, ignoreCase = true)) "MINIMAL" else "LOW"
+
+        fun thinkingLevelForModel(modelId: String): ThinkingLevel =
+            if (modelId.equals(FALLBACK_MODEL, ignoreCase = true)) ThinkingLevel.MINIMAL else ThinkingLevel.LOW
+
+        fun isNonTransientClientOrAuthError(code: Int = -1, message: String): Boolean {
+            if (code == 400 || code == 401 || code == 403) return true
+            val lower = message.lowercase(Locale.US)
+            return "app check" in lower ||
+                NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(lower) ||
+                "api key not valid" in lower ||
+                "permission denied" in lower ||
+                "invalid argument" in lower
+        }
+
+        fun isTransientBusyError(code: Int = -1, message: String): Boolean {
+            if (isNonTransientClientOrAuthError(code, message)) return false
+            if (code == 429 || code == 500 || code == 502 || code == 503 || code == 504) return true
+            val lower = message.lowercase(Locale.US)
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(lower) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in lower }
+        }
+
+        fun isModelUnavailableOrBusyError(code: Int = -1, message: String): Boolean {
+            if (isNonTransientClientOrAuthError(code, message)) return false
+            if (code == 404 || code == 410 || isTransientBusyError(code, message)) return true
+            val lower = message.lowercase(Locale.US)
+            return lower.contains("no longer available") ||
+                lower.contains("not found") ||
+                lower.contains("deprecated") ||
+                lower.contains("not supported for generatecontent") ||
+                lower.contains("unknown model")
+        }
     }
 }

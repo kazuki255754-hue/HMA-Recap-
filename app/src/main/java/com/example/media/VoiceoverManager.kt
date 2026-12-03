@@ -26,6 +26,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -108,11 +109,15 @@ class VoiceoverManager(context: Context) {
     }
 
     @OptIn(PublicPreviewAPI::class)
-    private fun getGeminiTtsModel(voiceId: String): GenerativeModel {
+    private fun getGeminiTtsModel(
+        voiceId: String,
+        modelId: String = "gemini-3.1-flash-tts-preview"
+    ): GenerativeModel {
         ensureFirebaseInitialized(appContext)
-        return ttsModels.getOrPut(voiceId) {
+        val cacheKey = "$modelId:$voiceId"
+        return ttsModels.getOrPut(cacheKey) {
             Firebase.ai.generativeModel(
-                modelName = "gemini-3.1-flash-tts-preview",
+                modelName = modelId,
                 generationConfig = generationConfig {
                     responseModalities = listOf(ResponseModality.AUDIO)
                     speechConfig = SpeechConfig(voice = Voice(voiceId))
@@ -356,7 +361,7 @@ class VoiceoverManager(context: Context) {
             }
 
             val (audioBytes, mime) = if (activeKey.isNotEmpty()) {
-                withTimeout(45_000L) {
+                withTimeout(75_000L) {
                     synthesizeViaGeminiRestTts(
                         apiKey = activeKey,
                         prompt = prompt,
@@ -367,18 +372,47 @@ class VoiceoverManager(context: Context) {
                 if (ensureFirebaseInitialized(appContext) == null) {
                     return@withContext null to "FirebaseApp is not initialized"
                 }
-                val model = getGeminiTtsModel(persona.id)
-                val response = withTimeout(45_000L) {
-                    model.generateContent(prompt)
+                val firebaseTtsModels = listOf("gemini-3.1-flash-tts-preview")
+                var lastErr: Exception? = null
+                var resultPair: Pair<ByteArray, String>? = null
+                for (modelId in firebaseTtsModels) {
+                    for (attempt in 1..2) {
+                        try {
+                            val model = getGeminiTtsModel(persona.id, modelId)
+                            val response = withTimeout(30_000L) {
+                                model.generateContent(prompt)
+                            }
+                            val audioPart = response.inlineDataParts.firstOrNull {
+                                it.mimeType.startsWith("audio/", ignoreCase = true)
+                            } ?: response.inlineDataParts.firstOrNull()
+                            val bytes = audioPart?.inlineData
+                            if (bytes != null && bytes.size > 44) {
+                                resultPair = bytes to audioPart.mimeType.lowercase(Locale.US)
+                                break
+                            }
+                            lastErr = IllegalStateException("Gemini TTS returned empty audio payload")
+                        } catch (e: TimeoutCancellationException) {
+                            lastErr = e
+                            if (attempt < 2) {
+                                delay(600L)
+                                continue
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            lastErr = e
+                            val msg = e.message.orEmpty()
+                            if (isNonTransientClientOrAuthError(-1, msg) || !isModelUnavailableOrBusyError(-1, msg)) {
+                                throw e
+                            }
+                            if (attempt < 2) {
+                                delay(800L)
+                            }
+                        }
+                    }
+                    if (resultPair != null) break
                 }
-                val audioPart = response.inlineDataParts.firstOrNull {
-                    it.mimeType.startsWith("audio/", ignoreCase = true)
-                } ?: response.inlineDataParts.firstOrNull()
-                val bytes = audioPart?.inlineData
-                if (bytes == null || bytes.size <= 44) {
-                    return@withContext null to "Gemini TTS returned empty audio payload"
-                }
-                bytes to audioPart.mimeType.lowercase(Locale.US)
+                resultPair ?: return@withContext null to (lastErr?.localizedMessage ?: "Gemini TTS failed")
             }
 
             if (audioBytes.size <= 44) {
@@ -403,7 +437,7 @@ class VoiceoverManager(context: Context) {
         }
     }
 
-    private fun synthesizeViaGeminiRestTts(
+    private suspend fun synthesizeViaGeminiRestTts(
         apiKey: String,
         prompt: String,
         voiceName: String
@@ -437,66 +471,122 @@ class VoiceoverManager(context: Context) {
         }.toString()
 
         val modelCandidates = listOf(
+            "gemini-3.1-flash-tts-preview",
             "gemini-3.8-flash-tts",
-            "gemini-3.8-flash-lite-tts",
-            "gemini-3.1-flash-tts-preview"
+            "gemini-3.8-flash-lite-tts"
         )
         var lastError: Exception? = null
-        for (modelId in modelCandidates) {
-            var conn: HttpURLConnection? = null
-            try {
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
-                conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 15_000
-                    readTimeout = 40_000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                    setRequestProperty("x-goog-api-key", apiKey)
-                }
-                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                if (code !in 200..299) {
-                    val errMsg = runCatching {
-                        JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
-                    }.getOrDefault("").ifBlank { "Gemini TTS HTTP $code" }
-                    lastError = IllegalStateException(errMsg)
-                    if (isModelUnavailableError(code, errMsg)) continue
-                    throw lastError
-                }
-
-                val root = JSONObject(body)
-                val parts = root.optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?: throw IllegalStateException("Gemini TTS returned no parts")
-                for (i in 0 until parts.length()) {
-                    val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
-                    val b64 = inline.optString("data")
-                    val mime = inline.optString("mimeType", "audio/pcm").lowercase(Locale.US)
-                    if (b64.isNotBlank()) {
-                        return Base64.decode(b64, Base64.DEFAULT) to mime
+        for ((modelIndex, modelId) in modelCandidates.withIndex()) {
+            val maxAttempts = if (modelIndex == 0) 2 else 1
+            for (attempt in 1..maxAttempts) {
+                var conn: HttpURLConnection? = null
+                try {
+                    val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
+                    conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 15_000
+                        readTimeout = 35_000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                        setRequestProperty("x-goog-api-key", apiKey)
                     }
+                    conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val body = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    if (code !in 200..299) {
+                        val errMsg = runCatching {
+                            JSONObject(body).optJSONObject("error")?.optString("message").orEmpty()
+                        }.getOrDefault("").ifBlank { "Gemini TTS HTTP $code" }
+                        lastError = IllegalStateException(errMsg)
+
+                        if (isNonTransientClientOrAuthError(code, errMsg)) {
+                            throw lastError
+                        }
+                        if (attempt < maxAttempts && isTransientBusyError(code, errMsg)) {
+                            delay(attempt * 1200L)
+                            continue
+                        }
+                        if (isModelUnavailableOrBusyError(code, errMsg) && modelIndex < modelCandidates.lastIndex) {
+                            delay(500L)
+                            break
+                        }
+                        throw lastError
+                    }
+
+                    val root = JSONObject(body)
+                    val parts = root.optJSONArray("candidates")
+                        ?.optJSONObject(0)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts")
+                        ?: throw IllegalStateException("Gemini TTS returned no parts")
+                    for (i in 0 until parts.length()) {
+                        val inline = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
+                        val b64 = inline.optString("data")
+                        val mime = inline.optString("mimeType", "audio/pcm").lowercase(Locale.US)
+                        if (b64.isNotBlank()) {
+                            return Base64.decode(b64, Base64.DEFAULT) to mime
+                        }
+                    }
+                    throw IllegalStateException("Gemini TTS returned empty audio payload")
+                } catch (e: TimeoutCancellationException) {
+                    lastError = e
+                    if (modelIndex < modelCandidates.lastIndex) break
+                    throw e
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                    val msg = e.message.orEmpty()
+                    if (isNonTransientClientOrAuthError(-1, msg)) {
+                        throw e
+                    }
+                    if (attempt < maxAttempts && isTransientBusyError(-1, msg)) {
+                        delay(attempt * 1200L)
+                        continue
+                    }
+                    if (isModelUnavailableOrBusyError(-1, msg) && modelIndex < modelCandidates.lastIndex) {
+                        break
+                    }
+                    throw e
+                } finally {
+                    conn?.disconnect()
                 }
-                throw IllegalStateException("Gemini TTS returned empty audio payload")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastError = e
-                if (!isModelUnavailableError(-1, e.message.orEmpty())) break
-            } finally {
-                conn?.disconnect()
             }
         }
         throw lastError ?: IllegalStateException("Gemini TTS request failed")
     }
 
-    private fun isModelUnavailableError(code: Int, message: String): Boolean {
-        if (code == 404 || code == 410) return true
+    private fun isNonTransientClientOrAuthError(code: Int, message: String): Boolean {
+        if (code == 400 || code == 401 || code == 403) return true
+        val lower = message.lowercase(Locale.US)
+        return lower.contains("app check") ||
+            Regex("\\b(?:400|401|403)\\b").containsMatchIn(lower) ||
+            lower.contains("api key not valid") ||
+            lower.contains("permission denied")
+    }
+
+    private fun isTransientBusyError(code: Int, message: String): Boolean {
+        if (isNonTransientClientOrAuthError(code, message)) return false
+        if (code == 429 || code == 500 || code == 502 || code == 503 || code == 504) return true
+        val lower = message.lowercase(Locale.US)
+        return lower.contains("high demand") ||
+            lower.contains("overloaded") ||
+            lower.contains("try again later") ||
+            lower.contains("temporarily unavailable") ||
+            lower.contains("unavailable") ||
+            lower.contains("resource exhausted") ||
+            lower.contains("resource_exhausted") ||
+            lower.contains("rate limit") ||
+            lower.contains("too many requests") ||
+            lower.contains("503") ||
+            lower.contains("429")
+    }
+
+    private fun isModelUnavailableOrBusyError(code: Int, message: String): Boolean {
+        if (isNonTransientClientOrAuthError(code, message)) return false
+        if (code == 404 || code == 410 || isTransientBusyError(code, message)) return true
         val lower = message.lowercase(Locale.US)
         return lower.contains("no longer available") ||
             lower.contains("not found") ||

@@ -120,7 +120,23 @@ data class StudioUiState(
 ) {
     val maxUnlockedStep: Int
         get() = StudioViewModel.computeMaxUnlockedStep(this)
+
+    val isActiveJobRunning: Boolean
+        get() = StudioViewModel.isActiveJobRunning(
+            aiState = aiState,
+            audioTranslateState = audioTranslateState,
+            retranscribingPartId = retranscribingPartId,
+            dubbingState = dubbingState,
+            renderState = renderState
+        )
 }
+
+data class BackNavigationOutcome(
+    val consumed: Boolean,
+    val nextTab: AppTab,
+    val nextStep: Int,
+    val blockedByActiveJob: Boolean = false
+)
 
 @androidx.annotation.OptIn(UnstableApi::class)
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
@@ -300,41 +316,81 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun setStudioStep(step: Int) {
         val clamped = step.coerceIn(1, 5)
         val state = _uiState.value
+        if (clamped == state.studioStep) return
+        if (state.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(state.language))
+            return
+        }
         val maxUnlocked = state.maxUnlockedStep
         if (clamped > maxUnlocked) {
             emitToast(stepLockMessage(maxUnlocked + 1, state.language))
             return
         }
-        if (clamped != 1 && previewPlayer.isPlaying) {
-            previewPlayer.pause()
-        }
-        if (clamped != 2 && splitPreviewPlayer.isPlaying) {
-            splitPreviewPlayer.pause()
-        }
-        if (clamped != 4 && dubbedPreviewPlayer.isPlaying) {
-            dubbedPreviewPlayer.pause()
-        }
-        if (clamped != 5 && renderedPlayer.isPlaying) {
-            renderedPlayer.pause()
-        }
-        voiceoverManager.stop()
+        pauseAllStepPlayersForStep(clamped)
         _uiState.update { it.copy(studioStep = clamped) }
     }
 
     fun handleBackNavigation(): Boolean {
         val state = _uiState.value
-        return when {
-            state.activeTab != AppTab.STUDIO -> {
-                _uiState.update { it.copy(activeTab = AppTab.STUDIO) }
-                true
+        val outcome = computeBackNavigation(state)
+        if (!outcome.consumed) return false
+        if (outcome.blockedByActiveJob) {
+            emitToast(activeJobBlockedMessage(state.language))
+            return true
+        }
+        if (outcome.nextTab != state.activeTab) {
+            _uiState.update { it.copy(activeTab = outcome.nextTab) }
+            return true
+        }
+        if (outcome.nextStep != state.studioStep) {
+            pauseAllStepPlayersForStep(outcome.nextStep)
+            _uiState.update { it.copy(studioStep = outcome.nextStep) }
+        }
+        return true
+    }
+
+    private fun pauseAllStepPlayersForStep(targetStep: Int) {
+        if (targetStep != 1 && previewPlayer.isPlaying) {
+            previewPlayer.pause()
+        }
+        if (targetStep != 2 && splitPreviewPlayer.isPlaying) {
+            splitPreviewPlayer.pause()
+        }
+        if (targetStep != 4 && dubbedPreviewPlayer.isPlaying) {
+            dubbedPreviewPlayer.pause()
+        }
+        if (targetStep != 5 && renderedPlayer.isPlaying) {
+            renderedPlayer.pause()
+        }
+        voiceoverManager.stop()
+    }
+
+    private inline fun updateStateAndClampStep(crossinline transform: (StudioUiState) -> StudioUiState) {
+        _uiState.update { current ->
+            val updated = transform(current)
+            val clampedStep = updated.studioStep.coerceIn(1, computeMaxUnlockedStep(updated))
+            if (clampedStep != updated.studioStep) {
+                pauseAllStepPlayersForStep(clampedStep)
+                updated.copy(studioStep = clampedStep)
+            } else {
+                updated
             }
-            state.studioStep > 1 -> {
-                setStudioStep(state.studioStep - 1)
-                true
-            }
-            else -> false
         }
     }
+
+    private fun invalidateDubbingAndRender(state: StudioUiState): StudioUiState =
+        state.copy(
+            dubbedParts = emptyList(),
+            perPartRenderPercent = emptyMap(),
+            activeDubbedPreviewIndex = 0,
+            dubbedPreviewPositionMs = 0L,
+            dubbedPreviewDurationMs = 0L,
+            dubbingState = DubbingUiState.Idle,
+            renderState = RenderUiState.Idle,
+            activeStep5PreviewPartNum = null,
+            showRenderCompletedModal = false,
+            lastSavedMoviesUri = ""
+        )
 
     fun toggleLanguage() {
         val next = if (_uiState.value.language == AppLanguage.EN) AppLanguage.MY else AppLanguage.EN
@@ -504,86 +560,83 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setAspectPreset(preset: AspectPreset) {
-        _uiState.update {
-            it.copy(
-                aspectPreset = preset,
-                dubbedParts = emptyList(),
-                dubbingState = DubbingUiState.Idle,
-                renderState = RenderUiState.Idle
-            )
+        if (_uiState.value.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(_uiState.value.language))
+            return
         }
+        updateStateAndClampStep { invalidateDubbingAndRender(it.copy(aspectPreset = preset)) }
     }
 
     fun setScreenFitMode(mode: ScreenFitMode) {
-        _uiState.update {
-            it.copy(
-                screenFitMode = mode,
-                dubbedParts = emptyList(),
-                dubbingState = DubbingUiState.Idle,
-                renderState = RenderUiState.Idle
-            )
+        if (_uiState.value.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(_uiState.value.language))
+            return
         }
+        updateStateAndClampStep { invalidateDubbingAndRender(it.copy(screenFitMode = mode)) }
     }
 
     fun setBlurStyle(style: BlurMaskStyle) {
-        _uiState.update {
-            it.copy(
-                blurConfig = it.blurConfig.copy(style = style),
-                dubbedParts = emptyList(),
-                dubbingState = DubbingUiState.Idle,
-                renderState = RenderUiState.Idle
-            )
+        if (_uiState.value.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(_uiState.value.language))
+            return
+        }
+        updateStateAndClampStep {
+            invalidateDubbingAndRender(it.copy(blurConfig = it.blurConfig.copy(style = style)))
         }
     }
 
     fun updateBlurAxis(y: Int? = null, height: Int? = null, width: Int? = null, strength: Int? = null) {
-        _uiState.update { state ->
+        if (_uiState.value.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(_uiState.value.language))
+            return
+        }
+        updateStateAndClampStep { state ->
             val current = state.blurConfig
-            state.copy(
-                blurConfig = current.copy(
-                    yPercent = y?.coerceIn(-50, 50) ?: current.yPercent,
-                    heightPercent = height?.coerceIn(-50, 50) ?: current.heightPercent,
-                    widthPercent = width?.coerceIn(-50, 50) ?: current.widthPercent,
-                    strengthPercent = strength?.coerceIn(-50, 50) ?: current.strengthPercent
-                ),
-                dubbedParts = emptyList(),
-                dubbingState = DubbingUiState.Idle,
-                renderState = RenderUiState.Idle
+            invalidateDubbingAndRender(
+                state.copy(
+                    blurConfig = current.copy(
+                        yPercent = y?.coerceIn(-50, 50) ?: current.yPercent,
+                        heightPercent = height?.coerceIn(-50, 50) ?: current.heightPercent,
+                        widthPercent = width?.coerceIn(-50, 50) ?: current.widthPercent,
+                        strengthPercent = strength?.coerceIn(-50, 50) ?: current.strengthPercent
+                    )
+                )
             )
         }
     }
 
     fun resetBlurToZero() {
-        _uiState.update {
-            it.copy(
-                blurConfig = it.blurConfig.copy(enabled = true, yPercent = 0, heightPercent = 0, widthPercent = 0, strengthPercent = 0),
-                dubbedParts = emptyList(),
-                dubbingState = DubbingUiState.Idle,
-                renderState = RenderUiState.Idle
+        if (_uiState.value.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(_uiState.value.language))
+            return
+        }
+        updateStateAndClampStep {
+            invalidateDubbingAndRender(
+                it.copy(
+                    blurConfig = it.blurConfig.copy(enabled = true, yPercent = 0, heightPercent = 0, widthPercent = 0, strengthPercent = 0)
+                )
             )
         }
         emitToast("Reset Blur Mask to 0% center")
     }
 
     fun setBlurEnabled(enabled: Boolean) {
-        _uiState.update {
-            it.copy(
-                blurConfig = it.blurConfig.copy(enabled = enabled),
-                dubbedParts = emptyList(),
-                dubbingState = DubbingUiState.Idle,
-                renderState = RenderUiState.Idle
-            )
+        if (_uiState.value.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(_uiState.value.language))
+            return
+        }
+        updateStateAndClampStep {
+            invalidateDubbingAndRender(it.copy(blurConfig = it.blurConfig.copy(enabled = enabled)))
         }
     }
 
     fun selectVoicePersona(persona: VoicePersona) {
-        _uiState.update {
-            it.copy(
-                selectedVoice = persona,
-                dubbedParts = emptyList(),
-                dubbingState = DubbingUiState.Idle,
-                renderState = RenderUiState.Idle
-            )
+        if (_uiState.value.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(_uiState.value.language))
+            return
+        }
+        updateStateAndClampStep {
+            invalidateDubbingAndRender(it.copy(selectedVoice = persona))
         }
         viewModelScope.launch {
             prefsRepo.setSelectedVoiceId(persona.id)
@@ -591,13 +644,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateVoiceRate(rate: Float) {
-        _uiState.update {
-            it.copy(
-                voiceRate = rate.coerceIn(0.75f, 1.50f),
-                dubbedParts = emptyList(),
-                dubbingState = DubbingUiState.Idle,
-                renderState = RenderUiState.Idle
-            )
+        if (_uiState.value.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(_uiState.value.language))
+            return
+        }
+        updateStateAndClampStep {
+            invalidateDubbingAndRender(it.copy(voiceRate = rate.coerceIn(0.75f, 1.50f)))
         }
     }
 
@@ -606,17 +658,20 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         originalBgm: Int? = null,
         autoDuck: Boolean? = null
     ) {
-        _uiState.update { state ->
+        if (_uiState.value.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(_uiState.value.language))
+            return
+        }
+        updateStateAndClampStep { state ->
             val current = state.audioMixSettings
-            state.copy(
-                audioMixSettings = current.copy(
-                    narrationGainPercent = narrationGain?.coerceIn(70, 150) ?: current.narrationGainPercent,
-                    originalBgmPercent = originalBgm?.coerceIn(0, 60) ?: current.originalBgmPercent,
-                    autoDuckingEnabled = autoDuck ?: current.autoDuckingEnabled
-                ),
-                dubbedParts = emptyList(),
-                dubbingState = DubbingUiState.Idle,
-                renderState = RenderUiState.Idle
+            invalidateDubbingAndRender(
+                state.copy(
+                    audioMixSettings = current.copy(
+                        narrationGainPercent = narrationGain?.coerceIn(70, 150) ?: current.narrationGainPercent,
+                        originalBgmPercent = originalBgm?.coerceIn(0, 60) ?: current.originalBgmPercent,
+                        autoDuckingEnabled = autoDuck ?: current.autoDuckingEnabled
+                    )
+                )
             )
         }
     }
@@ -737,7 +792,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setSourceAudioLanguage(language: SourceAudioLanguage) {
-        _uiState.update { it.copy(sourceAudioLanguage = language) }
+        val current = _uiState.value
+        if (current.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(current.language))
+            return
+        }
+        if (current.sourceAudioLanguage == language) return
+        updateStateAndClampStep { state ->
+            invalidateDubbingAndRender(
+                state.copy(
+                    sourceAudioLanguage = language,
+                    copyPromptSynced = false,
+                    pasteTranslationSynced = false,
+                    step3ScriptConfirmed = false,
+                    audioTranslateState = AudioTranslateUiState.Idle
+                )
+            )
+        }
     }
 
     fun setParallelWorkers(workers: Int) {
@@ -761,40 +832,48 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateSceneOriginalText(partId: Int, newText: String) {
-        _uiState.update { state ->
+        if (_uiState.value.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(_uiState.value.language))
+            return
+        }
+        updateStateAndClampStep { state ->
             val updated = state.scenes.map { part ->
                 if (part.id == partId) part.copy(originalText = newText) else part
             }
-            state.copy(
-                scenes = updated,
-                step3ScriptConfirmed = true,
-                dubbedParts = emptyList(),
-                perPartRenderPercent = emptyMap(),
-                dubbingState = DubbingUiState.Idle,
-                renderState = RenderUiState.Idle
+            val hasScripts = updated.any { it.burmeseText.isNotBlank() || it.originalText.isNotBlank() }
+            invalidateDubbingAndRender(
+                state.copy(
+                    scenes = updated,
+                    step3ScriptConfirmed = hasScripts,
+                    pasteTranslationSynced = if (hasScripts) state.pasteTranslationSynced else false
+                )
             )
         }
     }
 
     fun updateSceneBurmeseText(partId: Int, newText: String) {
-        _uiState.update { state ->
+        if (_uiState.value.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(_uiState.value.language))
+            return
+        }
+        updateStateAndClampStep { state ->
             val updated = state.scenes.map { part ->
                 if (part.id == partId) part.copy(burmeseText = newText) else part
             }
-            state.copy(
-                scenes = updated,
-                step3ScriptConfirmed = true,
-                dubbedParts = emptyList(),
-                perPartRenderPercent = emptyMap(),
-                dubbingState = DubbingUiState.Idle,
-                renderState = RenderUiState.Idle
+            val hasScripts = updated.any { it.burmeseText.isNotBlank() || it.originalText.isNotBlank() }
+            invalidateDubbingAndRender(
+                state.copy(
+                    scenes = updated,
+                    step3ScriptConfirmed = hasScripts,
+                    pasteTranslationSynced = if (hasScripts) state.pasteTranslationSynced else false
+                )
             )
         }
     }
 
     fun buildCopyAllPayload(): String {
         val state = _uiState.value
-        _uiState.update { it.copy(copyPromptSynced = true, step3ScriptConfirmed = true) }
+        _uiState.update { it.copy(copyPromptSynced = true) }
         return buildTranslationPromptPayload(state.scenes, state.sourceAudioLanguage)
     }
 
@@ -804,6 +883,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun applyBulkPastedTranslations(rawText: String) {
+        if (_uiState.value.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(_uiState.value.language))
+            return
+        }
         val trimmed = rawText.trim()
         if (trimmed.isEmpty()) {
             emitToast("Please paste translated text first")
@@ -815,20 +898,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             existingScenes = _uiState.value.scenes,
             chunkSec = DEFAULT_SCENE_CHUNK_SEC.toLong()
         )
+        val hasScripts = matchedCount > 0 && updated.any { it.burmeseText.isNotBlank() || it.originalText.isNotBlank() }
+        if (!hasScripts) {
+            emitToast("No matching [Part N] lines found in pasted text")
+            return
+        }
 
-        _uiState.update {
-            it.copy(
-                scenes = updated,
-                pasteTranslationSynced = true,
-                step3ScriptConfirmed = true,
-                dubbedParts = emptyList(),
-                perPartRenderPercent = emptyMap(),
-                activeDubbedPreviewIndex = 0,
-                dubbingState = DubbingUiState.Idle,
-                renderState = RenderUiState.Idle,
-                audioTranslateState = AudioTranslateUiState.Completed(
-                    partsCount = updated.size,
-                    extractedCount = updated.count { p -> !p.extractedAudioPath.isNullOrBlank() }
+        updateStateAndClampStep { state ->
+            invalidateDubbingAndRender(
+                state.copy(
+                    scenes = updated,
+                    pasteTranslationSynced = true,
+                    step3ScriptConfirmed = true,
+                    audioTranslateState = AudioTranslateUiState.Completed(
+                        partsCount = updated.size,
+                        extractedCount = updated.count { p -> !p.extractedAudioPath.isNullOrBlank() }
+                    )
                 )
             )
         }
@@ -838,10 +923,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     // STEP 2: Media3 Transformer pipeline -> Detect >=3s silence + split into 20s MP4 segments + Gemini AI narration
     fun runStep2SilenceCutSplitAndNarration() {
         val state = _uiState.value
+        if (state.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(state.language))
+            return
+        }
         val sourceUri = state.selectedVideoUri
         if (sourceUri == null) {
             emitToast("Select a movie video in Step (1) first")
-            setStudioStep(1)
+            _uiState.update { it.copy(studioStep = 1) }
             return
         }
 
@@ -853,18 +942,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         activeRenderJob = viewModelScope.launch {
             try {
-                _uiState.update {
-                    it.copy(
-                        aiState = AiUiState.Loading("1/3 Media3 Transformer scanning audio for ≥3s silent gaps..."),
-                        activeSplitPreviewPartId = null,
-                        copyPromptSynced = false,
-                        pasteTranslationSynced = false,
-                        step3ScriptConfirmed = false,
-                        audioTranslateState = AudioTranslateUiState.Idle,
-                        dubbingState = DubbingUiState.Idle,
-                        dubbedParts = emptyList(),
-                        activeDubbedPreviewIndex = 0,
-                        renderState = RenderUiState.Idle
+                updateStateAndClampStep {
+                    invalidateDubbingAndRender(
+                        it.copy(
+                            aiState = AiUiState.Loading("1/3 Media3 Transformer scanning audio for ≥3s silent gaps..."),
+                            activeSplitPreviewPartId = null,
+                            copyPromptSynced = false,
+                            pasteTranslationSynced = false,
+                            step3ScriptConfirmed = false,
+                            audioTranslateState = AudioTranslateUiState.Idle
+                        )
                     )
                 }
 
@@ -894,15 +981,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     val startSec = (segs.firstOrNull()?.startMs ?: 0L) / 1000L
                     val endSec = ((segs.lastOrNull()?.endMs ?: ((startSec + 1L) * 1000L)) / 1000L)
                         .coerceAtLeast(startSec + 1L)
-                    val existing = state.scenes.getOrNull(idx)
                     ScenePart(
                         id = idx + 1,
                         startSec = startSec,
                         endSec = endSec,
-                        originalText = existing?.originalText.orEmpty(),
-                        burmeseText = existing?.burmeseText.orEmpty(),
+                        originalText = "",
+                        burmeseText = "",
                         sourceSegments = segs,
-                        splitVideoPath = null
+                        splitVideoPath = null,
+                        extractedAudioPath = null
                     )
                 }
 
@@ -1133,10 +1220,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     // STEP 3: Extract original audio from all 20s parts & translate to Burmese
     fun runStep3ExtractAudioAndTranslate() {
         val state = _uiState.value
+        if (state.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(state.language))
+            return
+        }
         val sourceUri = state.selectedVideoUri
         if (sourceUri == null) {
             emitToast("Select a movie video in Step (1) first")
-            setStudioStep(1)
+            _uiState.update { it.copy(studioStep = 1) }
+            return
+        }
+        if (state.maxUnlockedStep < 3) {
+            emitToast(stepLockMessage(3, state.language))
             return
         }
 
@@ -1145,18 +1240,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         activeRenderJob = viewModelScope.launch {
             try {
-                _uiState.update {
-                    it.copy(
-                        copyPromptSynced = false,
-                        pasteTranslationSynced = false,
-                        audioTranslateState = AudioTranslateUiState.Processing(
-                            progressPercent = 4,
-                            statusText = "1/2 Extracting original audio from all 20s parts..."
-                        ),
-                        dubbingState = DubbingUiState.Idle,
-                        dubbedParts = emptyList(),
-                        perPartRenderPercent = emptyMap(),
-                        renderState = RenderUiState.Idle
+                updateStateAndClampStep {
+                    invalidateDubbingAndRender(
+                        it.copy(
+                            copyPromptSynced = false,
+                            pasteTranslationSynced = false,
+                            step3ScriptConfirmed = false,
+                            audioTranslateState = AudioTranslateUiState.Processing(
+                                progressPercent = 4,
+                                statusText = "1/2 Extracting original audio from all 20s parts..."
+                            )
+                        )
                     )
                 }
 
@@ -1235,20 +1329,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     sourceLanguage = state.sourceAudioLanguage,
                     parallelWorkers = state.parallelWorkers,
                     onBatchCompleted = { batchScripts, batchPct ->
-                        val byPartNum = batchScripts.associateBy { it.partNumber }
                         val scaled = (48 + batchPct * 0.50f).toInt().coerceIn(48, 99)
                         _uiState.update { current ->
-                            val updatedScenes = current.scenes.map { existing ->
-                                val matched = byPartNum[existing.id]
-                                if (matched != null) {
-                                    existing.copy(
-                                        originalText = matched.originalSummary.takeIf { it.isNotBlank() } ?: existing.originalText,
-                                        burmeseText = ""
-                                    )
-                                } else {
-                                    existing
-                                }
-                            }
+                            val updatedScenes = mergeOriginalTranscriptionPreservingBurmese(
+                                existingScenes = current.scenes,
+                                transcribedParts = batchScripts,
+                                fallbackByIndex = false
+                            )
                             current.copy(
                                 scenes = updatedScenes,
                                 audioTranslateState = if (current.audioTranslateState is AudioTranslateUiState.Processing) {
@@ -1274,16 +1361,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
 
                 transcribeResult.onSuccess { transcribedParts ->
-                    val byPartNum = transcribedParts.associateBy { it.partNumber }
-                    val updatedScenes = _uiState.value.scenes.mapIndexed { idx, existing ->
-                        val matched = byPartNum[existing.id] ?: transcribedParts.getOrNull(idx)
-                        val audioPath = extractedMap[idx]?.absolutePath
-                        existing.copy(
-                            originalText = matched?.originalSummary?.takeIf { it.isNotBlank() } ?: existing.originalText,
-                            burmeseText = "",
-                            extractedAudioPath = audioPath ?: existing.extractedAudioPath
-                        )
-                    }
+                    val audioPathsByIndex = extractedMap.mapValues { (_, file) -> file.absolutePath }
+                    val updatedScenes = mergeOriginalTranscriptionPreservingBurmese(
+                        existingScenes = _uiState.value.scenes,
+                        transcribedParts = transcribedParts,
+                        extractedAudioPathsByIndex = audioPathsByIndex,
+                        fallbackByIndex = true
+                    )
                     segmentRepo.updateBatchStatus(
                         projectKey = projectKey,
                         partNumbers = updatedScenes.map { it.id },
@@ -1332,8 +1416,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun retranscribeSinglePartInStep3(part: ScenePart) {
         val state = _uiState.value
+        if (state.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(state.language))
+            return
+        }
         val sourceUri = state.selectedVideoUri ?: run {
             emitToast("Select a movie video in Step (1) first")
+            return
+        }
+        if (state.maxUnlockedStep < 3) {
+            emitToast(stepLockMessage(3, state.language))
             return
         }
         val projectKey = sourceUri.toString()
@@ -1378,22 +1470,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         progressPercent = 100,
                         stageMessage = "Original text re-transcribed"
                     )
-                    _uiState.update { current ->
+                    updateStateAndClampStep { current ->
                         val updated = current.scenes.map { existing ->
                             if (existing.id == part.id) {
                                 existing.copy(
                                     originalText = script.originalSummary.ifBlank { existing.originalText },
-                                    burmeseText = "",
+                                    burmeseText = existing.burmeseText,
                                     extractedAudioPath = audioFile?.absolutePath ?: existing.extractedAudioPath
                                 )
                             } else {
                                 existing
                             }
                         }
-                        current.copy(
-                            scenes = updated,
-                            step3ScriptConfirmed = true,
-                            retranscribingPartId = null
+                        val hasScripts = updated.any { it.burmeseText.isNotBlank() || it.originalText.isNotBlank() }
+                        invalidateDubbingAndRender(
+                            current.copy(
+                                scenes = updated,
+                                step3ScriptConfirmed = hasScripts,
+                                retranscribingPartId = null
+                            )
                         )
                     }
                     emitToast("Re-transcribed original text for Part #${part.id}")
@@ -1421,10 +1516,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     // STEP 4: Dub Burmese voiceover onto all 20s parts for preview & saving
     fun runStep4DubAllParts() {
         val state = _uiState.value
+        if (state.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(state.language))
+            return
+        }
         val sourceUri = state.selectedVideoUri
         if (sourceUri == null) {
             emitToast("Select a movie video in Step (1) first")
-            setStudioStep(1)
+            _uiState.update { it.copy(studioStep = 1) }
+            return
+        }
+        if (state.maxUnlockedStep < 4) {
+            emitToast(stepLockMessage(4, state.language))
             return
         }
 
@@ -1433,13 +1536,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
         activeRenderJob = viewModelScope.launch {
             try {
-                _uiState.update {
-                    it.copy(
+                updateStateAndClampStep {
+                    invalidateDubbingAndRender(it).copy(
                         dubbingState = DubbingUiState.Dubbing(
                             progressPercent = 2,
                             statusText = "Preparing Burmese voiceover dubbing..."
-                        ),
-                        renderState = RenderUiState.Idle
+                        )
                     )
                 }
 
@@ -1546,10 +1648,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     // STEP 5: Combine all Burmese-dubbed 20s parts into 1 single final MP4
     fun startRenderMp4() {
         val state = _uiState.value
+        if (state.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(state.language))
+            return
+        }
         val sourceUri = state.selectedVideoUri
         if (sourceUri == null) {
             emitToast("Select a movie video in Step (1) first")
-            setStudioStep(1)
+            _uiState.update { it.copy(studioStep = 1) }
+            return
+        }
+        if (state.maxUnlockedStep < 5) {
+            emitToast(stepLockMessage(5, state.language))
             return
         }
 
@@ -2207,6 +2317,71 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             return updated to matchedCount
         }
 
+        fun mergeOriginalTranscriptionPreservingBurmese(
+            existingScenes: List<ScenePart>,
+            transcribedParts: List<com.example.data.ai.GeneratedSceneScript>,
+            extractedAudioPathsByIndex: Map<Int, String> = emptyMap(),
+            fallbackByIndex: Boolean = true
+        ): List<ScenePart> {
+            val byPartNum = transcribedParts.associateBy { it.partNumber }
+            return existingScenes.mapIndexed { idx, existing ->
+                val matched = byPartNum[existing.id] ?: if (fallbackByIndex) transcribedParts.getOrNull(idx) else null
+                val audioPath = extractedAudioPathsByIndex[idx]
+                if (matched != null || audioPath != null) {
+                    existing.copy(
+                        originalText = matched?.originalSummary?.takeIf { it.isNotBlank() } ?: existing.originalText,
+                        burmeseText = existing.burmeseText,
+                        extractedAudioPath = audioPath ?: existing.extractedAudioPath
+                    )
+                } else {
+                    existing
+                }
+            }
+        }
+
+        fun isActiveJobRunning(
+            aiState: AiUiState = AiUiState.Idle,
+            audioTranslateState: AudioTranslateUiState = AudioTranslateUiState.Idle,
+            retranscribingPartId: Int? = null,
+            dubbingState: DubbingUiState = DubbingUiState.Idle,
+            renderState: RenderUiState = RenderUiState.Idle
+        ): Boolean =
+            aiState is AiUiState.Loading ||
+                audioTranslateState is AudioTranslateUiState.Processing ||
+                retranscribingPartId != null ||
+                dubbingState is DubbingUiState.Dubbing ||
+                renderState is RenderUiState.Rendering
+
+        fun computeBackNavigation(state: StudioUiState): BackNavigationOutcome {
+            if (state.activeTab != AppTab.STUDIO) {
+                return BackNavigationOutcome(
+                    consumed = true,
+                    nextTab = AppTab.STUDIO,
+                    nextStep = state.studioStep
+                )
+            }
+            if (state.isActiveJobRunning) {
+                return BackNavigationOutcome(
+                    consumed = true,
+                    nextTab = AppTab.STUDIO,
+                    nextStep = state.studioStep,
+                    blockedByActiveJob = true
+                )
+            }
+            if (state.studioStep > 1) {
+                return BackNavigationOutcome(
+                    consumed = true,
+                    nextTab = AppTab.STUDIO,
+                    nextStep = state.studioStep - 1
+                )
+            }
+            return BackNavigationOutcome(
+                consumed = false,
+                nextTab = AppTab.STUDIO,
+                nextStep = 1
+            )
+        }
+
         fun computeMaxUnlockedStep(state: StudioUiState): Int =
             computeMaxUnlockedStep(
                 hasSelectedVideo = state.selectedVideoUri != null,
@@ -2232,20 +2407,35 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             renderState: RenderUiState = RenderUiState.Idle
         ): Int {
             if (!hasSelectedVideo) return 1
-            val step2Done = aiState is AiUiState.Success ||
-                (aiState !is AiUiState.Loading && scenes.any { !it.splitVideoPath.isNullOrBlank() })
+
+            val step2Done = aiState is AiUiState.Success &&
+                scenes.any { !it.splitVideoPath.isNullOrBlank() }
             if (!step2Done) return 2
-            val step3Done = step3ScriptConfirmed ||
-                audioTranslateState is AudioTranslateUiState.Completed ||
-                pasteTranslationSynced ||
-                scenes.any { !it.extractedAudioPath.isNullOrBlank() }
+
+            val hasNonBlankScripts = scenes.any {
+                it.burmeseText.isNotBlank() || it.originalText.isNotBlank()
+            }
+            val step3Done = audioTranslateState !is AudioTranslateUiState.Processing &&
+                audioTranslateState !is AudioTranslateUiState.Error &&
+                hasNonBlankScripts &&
+                (audioTranslateState is AudioTranslateUiState.Completed ||
+                    pasteTranslationSynced ||
+                    step3ScriptConfirmed)
             if (!step3Done) return 3
-            val step4Done = hasDubbedParts ||
-                dubbingState is DubbingUiState.Completed ||
-                renderState is RenderUiState.Completed ||
-                renderState is RenderUiState.Rendering
+
+            val step4Done = dubbingState !is DubbingUiState.Dubbing &&
+                dubbingState !is DubbingUiState.Error &&
+                ((dubbingState is DubbingUiState.Completed && hasDubbedParts) ||
+                    renderState is RenderUiState.Completed)
             return if (step4Done) 5 else 4
         }
+
+        fun activeJobBlockedMessage(language: AppLanguage): String =
+            if (language == AppLanguage.MY) {
+                "လုပ်ဆောင်နေဆဲဖြစ်ပါသည် — နောက်သို့ပြန်သွားရန် ခဏစောင့်ပါ သို့မဟုတ် Cancel နှိပ်ပါ။"
+            } else {
+                "Processing in progress — please wait or tap Cancel before navigating."
+            }
 
         fun stepLockMessage(requiredNextStep: Int, language: AppLanguage): String {
             return when (requiredNextStep) {
@@ -2255,19 +2445,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     "Select a movie video in Step 1 first."
                 }
                 3 -> if (language == AppLanguage.MY) {
-                    "Step 2 တွင် ဗီဒီယိုပိုင်းခြားခြင်း (Silence Cut & 20s Splits) အရင်လုပ်ဆောင်ပါ။"
+                    "Step 2 တွင် ဗီဒီယိုပိုင်းခြားခြင်းနှင့် AI ဇာတ်ကြောင်း ပြီးဆုံးအောင် အရင်လုပ်ဆောင်ပါ။"
                 } else {
-                    "Complete Silence Cut & 20s Splits in Step 2 first."
+                    "Complete 20s video splitting and AI Story in Step 2 first."
                 }
                 4 -> if (language == AppLanguage.MY) {
-                    "Step 3 တွင် မူရင်းအသံထုတ်ခြင်း သို့မဟုတ် စာသားထည့်သွင်းခြင်း အရင်ပြုလုပ်ပါ။"
+                    "Step 3 တွင် မူရင်းအသံစာသားထုတ်ခြင်း သို့မဟုတ် မြန်မာစာသားထည့်သွင်းခြင်း အရင်ပြီးစီးအောင်လုပ်ပါ။"
                 } else {
-                    "Extract original audio or confirm narration text in Step 3 first."
+                    "Complete audio transcription or Burmese translation in Step 3 first."
                 }
                 else -> if (language == AppLanguage.MY) {
-                    "Step 4 တွင် မြန်မာအသံထပ်ခြင်း (Dub All Parts) အရင်လုပ်ဆောင်ပါ။"
+                    "Step 4 တွင် မြန်မာအသံထပ်ခြင်း (Dub All Parts) အရင်ပြီးဆုံးအောင်လုပ်ဆောင်ပါ။"
                 } else {
-                    "Run Burmese Dubbing in Step 4 first."
+                    "Complete Burmese Dubbing in Step 4 first."
                 }
             }
         }

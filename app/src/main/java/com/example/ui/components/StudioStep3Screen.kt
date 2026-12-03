@@ -19,7 +19,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
@@ -36,7 +35,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -98,23 +96,12 @@ fun StudioStep3Screen(
             horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            OutlinedButton(
-                onClick = onBackToStep2,
-                border = BorderStroke(1.dp, StudioBorder),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("step3_back_button")
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(labels.btnBack, style = MaterialTheme.typography.labelMedium, color = Color.White)
-            }
+            StudioStepBackButton(
+                label = labels.btnBack,
+                isBusy = state.isActiveJobRunning,
+                testTag = "step3_back_button",
+                onClick = onBackToStep2
+            )
         }
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -155,7 +142,7 @@ fun StudioStep3Screen(
                             color = if (active) StudioPurple.copy(alpha = 0.28f) else Color(0xFF1E293B),
                             border = BorderStroke(1.dp, if (active) StudioPurple else StudioBorder),
                             modifier = Modifier
-                                .heightIn(min = 38.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("source_lang_${lang.code}")
                         ) {
                             Box(
@@ -190,7 +177,7 @@ fun StudioStep3Screen(
                             border = BorderStroke(1.dp, if (active) StudioCyanLight else StudioBorder),
                             modifier = Modifier
                                 .weight(1f)
-                                .heightIn(min = 42.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("worker_count_$workers")
                         ) {
                             Box(
@@ -448,7 +435,7 @@ fun StudioStep3Screen(
         // 2-Column Compact Part Cards Grid (with Copy, Orig Audio Play, Re-Transcribe, & Edit -> Modal)
         if (state.scenes.isNotEmpty()) {
             val pageSize = 12
-            var currentPage by remember(state.selectedVideoUri, state.scenes.size) { mutableIntStateOf(0) }
+            var currentPage by remember(state.selectedVideoUri) { mutableIntStateOf(0) }
             val totalPages = ((state.scenes.size + pageSize - 1) / pageSize).coerceAtLeast(1)
             val safePage = currentPage.coerceIn(0, totalPages - 1)
             val startIdx = safePage * pageSize
@@ -678,7 +665,7 @@ fun StudioStep3Screen(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        val step4Locked = state.maxUnlockedStep < 4
+        val step4Locked = state.maxUnlockedStep < 4 || state.isActiveJobRunning
         GradientPrimaryButton(
             text = labels.ctaNextStep4,
             onClick = onNextStep4,

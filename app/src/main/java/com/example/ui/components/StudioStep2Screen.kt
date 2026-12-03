@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Lock
@@ -109,23 +108,12 @@ fun StudioStep2Screen(
             horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            OutlinedButton(
-                onClick = onBackToStep1,
-                border = BorderStroke(1.dp, StudioBorder),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("step2_back_button")
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(labels.btnBack, style = MaterialTheme.typography.labelMedium, color = Color.White)
-            }
+            StudioStepBackButton(
+                label = labels.btnBack,
+                isBusy = state.isActiveJobRunning,
+                testTag = "step2_back_button",
+                onClick = onBackToStep1
+            )
         }
 
         Spacer(modifier = Modifier.height(14.dp))
@@ -420,7 +408,7 @@ fun StudioStep2Screen(
         // 20-Second Parts 2-Column Compact Grid (matches reference workflow, paginated for long movies)
         if (state.scenes.isNotEmpty()) {
             val pageSize = 12
-            var currentPage by remember(state.selectedVideoUri, state.scenes.size) { mutableIntStateOf(0) }
+            var currentPage by remember(state.selectedVideoUri) { mutableIntStateOf(0) }
             val totalPages = ((state.scenes.size + pageSize - 1) / pageSize).coerceAtLeast(1)
             val safePage = currentPage.coerceIn(0, totalPages - 1)
             val startIdx = safePage * pageSize
@@ -576,7 +564,7 @@ fun StudioStep2Screen(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        val step3Locked = state.maxUnlockedStep < 3
+        val step3Locked = state.maxUnlockedStep < 3 || state.isActiveJobRunning
         GradientPrimaryButton(
             text = labels.ctaNextStep3,
             onClick = onNextStep3,

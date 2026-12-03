@@ -7,6 +7,7 @@ import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Bundle
+import androidx.core.net.toUri
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -152,7 +153,7 @@ fun HmaRecapApp(
         }
     }
 
-    val shouldInterceptBack = state.activeTab != AppTab.STUDIO || state.studioStep > 1
+    val shouldInterceptBack = state.activeTab != AppTab.STUDIO || state.studioStep > 1 || state.isActiveJobRunning
     BackHandler(enabled = shouldInterceptBack) {
         studioViewModel.handleBackNavigation()
     }
@@ -397,6 +398,7 @@ fun HmaRecapApp(
                                 StudioStepperBar(
                                     currentStep = state.studioStep,
                                     maxUnlockedStep = state.maxUnlockedStep,
+                                    isBusy = state.isActiveJobRunning,
                                     labels = labels,
                                     onStepSelected = { studioViewModel.setStudioStep(it) }
                                 )
@@ -561,7 +563,7 @@ fun HmaRecapApp(
                                     onOpenUrl = { targetUrl ->
                                         try {
                                             context.startActivity(
-                                                Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl))
+                                                Intent(Intent.ACTION_VIEW, targetUrl.toUri())
                                             )
                                         } catch (_: Exception) {
                                             studioViewModel.emitToast("No app found to open $targetUrl")

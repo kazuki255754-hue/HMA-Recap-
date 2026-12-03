@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
@@ -122,23 +121,12 @@ fun StudioStep4Screen(
             horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            OutlinedButton(
-                onClick = onBackToStep3,
-                border = BorderStroke(1.dp, StudioBorder),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("step4_back_button")
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(labels.btnBack, style = MaterialTheme.typography.labelMedium, color = Color.White)
-            }
+            StudioStepBackButton(
+                label = labels.btnBack,
+                isBusy = state.isActiveJobRunning,
+                testTag = "step4_back_button",
+                onClick = onBackToStep3
+            )
         }
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -433,7 +421,7 @@ fun StudioStep4Screen(
         if (state.scenes.isNotEmpty()) {
             Spacer(modifier = Modifier.height(12.dp))
             val pageSize = 12
-            var currentPage by remember(state.selectedVideoUri, state.scenes.size) { mutableIntStateOf(0) }
+            var currentPage by remember(state.selectedVideoUri) { mutableIntStateOf(0) }
             val totalPages = ((state.scenes.size + pageSize - 1) / pageSize).coerceAtLeast(1)
             val safePage = currentPage.coerceIn(0, totalPages - 1)
             val startIdx = safePage * pageSize
@@ -618,7 +606,7 @@ fun StudioStep4Screen(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            val step5Locked = state.maxUnlockedStep < 5
+            val step5Locked = state.maxUnlockedStep < 5 || state.isActiveJobRunning
             OutlinedButton(
                 onClick = onNextStep5,
                 border = BorderStroke(1.dp, if (step5Locked) Color(0xFF334155) else StudioBorder),
@@ -647,15 +635,15 @@ fun StudioStep4Screen(
             GradientPrimaryButton(
                 text = labels.btnRenderCombine,
                 onClick = onCombineFinalMp4,
-                enabled = hasVideo && !isDubbing && !isRendering,
+                locked = step5Locked,
                 modifier = Modifier
                     .weight(1.2f)
                     .testTag("step4_combine_mp4_button"),
                 leadingIcon = {
                     Icon(
-                        imageVector = Icons.Filled.MovieCreation,
+                        imageVector = if (step5Locked) Icons.Filled.Lock else Icons.Filled.MovieCreation,
                         contentDescription = null,
-                        tint = Color.White,
+                        tint = if (step5Locked) StudioTextSecondary else Color.White,
                         modifier = Modifier.size(18.dp)
                     )
                 }

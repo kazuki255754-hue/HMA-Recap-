@@ -1,8 +1,11 @@
 package com.example
 
+import com.example.data.ai.GeneratedSceneScript
+import com.example.data.ai.RecapAiRepository
 import com.example.media.VoiceoverManager
 import com.example.model.AiUiState
 import com.example.model.AppLanguage
+import com.example.model.AppTab
 import com.example.model.AudioTranslateUiState
 import com.example.model.DubbingUiState
 import com.example.model.RenderUiState
@@ -13,6 +16,7 @@ import com.example.model.StudioVoiceCatalog
 import com.example.model.VoiceGender
 import com.example.ui.viewmodel.StudioUiState
 import com.example.ui.viewmodel.StudioViewModel
+import com.google.firebase.ai.type.ThinkingLevel
 import org.junit.Assert.*
 import org.junit.Test
 import kotlin.math.PI
@@ -111,7 +115,7 @@ class ExampleUnitTest {
     // No video selected -> locked at Step 1
     assertEquals(1, StudioViewModel.computeMaxUnlockedStep(StudioUiState()))
 
-    // Video selected -> Step 2 unlocked, Step 3 still locked even if initial placeholder scene has burmeseText
+    // Video selected -> Step 2 unlocked, Step 3 still locked even if initial placeholder scene has text
     val step2Initial = listOf(ScenePart(id = 1, startSec = 0L, endSec = 20L, burmeseText = "Draft"))
     assertEquals(
       2,
@@ -121,64 +125,135 @@ class ExampleUnitTest {
       )
     )
 
-    // While Step 2 is still running, Step 3 stays locked
+    // While Step 2 is running OR failed (even with split clips present), Step 3 MUST stay locked
+    val splitWithAudio = listOf(
+      ScenePart(
+        id = 1,
+        startSec = 0L,
+        endSec = 20L,
+        splitVideoPath = "/tmp/p1.mp4",
+        extractedAudioPath = "/tmp/a1.wav"
+      )
+    )
     assertEquals(
       2,
       StudioViewModel.computeMaxUnlockedStep(
         hasSelectedVideo = true,
         aiState = AiUiState.Loading("Splitting..."),
-        scenes = listOf(ScenePart(id = 1, startSec = 0L, endSec = 20L, splitVideoPath = "/tmp/p1.mp4"))
+        scenes = splitWithAudio
+      )
+    )
+    assertEquals(
+      2,
+      StudioViewModel.computeMaxUnlockedStep(
+        hasSelectedVideo = true,
+        aiState = AiUiState.Error("High demand"),
+        scenes = splitWithAudio
       )
     )
 
-    // Step 2 completed (split video path or AI Success) -> Step 3 unlocked, Step 4 locked until confirmed
-    val splitScenes = listOf(ScenePart(id = 1, startSec = 0L, endSec = 20L, splitVideoPath = "/tmp/p1.mp4"))
+    // Step 2 fully completed (Success + split clips) -> Step 3 unlocked; extractedAudioPath alone never unlocks Step 4
     assertEquals(
       3,
       StudioViewModel.computeMaxUnlockedStep(
         hasSelectedVideo = true,
         aiState = AiUiState.Success("Split Ready", "1 Part", "Done"),
-        scenes = splitScenes
+        scenes = splitWithAudio
       )
     )
 
-    // Step 3 confirmed via transcription / copy / paste / edit -> Step 4 unlocked
+    // step3ScriptConfirmed with blank script does NOT unlock Step 4
+    assertEquals(
+      3,
+      StudioViewModel.computeMaxUnlockedStep(
+        hasSelectedVideo = true,
+        aiState = AiUiState.Success("Split Ready", "1 Part", "Done"),
+        scenes = splitWithAudio,
+        step3ScriptConfirmed = true
+      )
+    )
+
+    // Step 3 Processing or Error keeps Step 4 locked even if scenes contain script text
+    val narratedSplitScenes = listOf(
+      ScenePart(
+        id = 1,
+        startSec = 0L,
+        endSec = 20L,
+        originalText = "Hello",
+        burmeseText = "မင်္ဂလာပါ",
+        splitVideoPath = "/tmp/p1.mp4"
+      )
+    )
+    assertEquals(
+      3,
+      StudioViewModel.computeMaxUnlockedStep(
+        hasSelectedVideo = true,
+        aiState = AiUiState.Success("Split Ready", "1 Part", "Done"),
+        scenes = narratedSplitScenes,
+        step3ScriptConfirmed = true,
+        audioTranslateState = AudioTranslateUiState.Processing(40, "Transcribing...")
+      )
+    )
+    assertEquals(
+      3,
+      StudioViewModel.computeMaxUnlockedStep(
+        hasSelectedVideo = true,
+        aiState = AiUiState.Success("Split Ready", "1 Part", "Done"),
+        scenes = narratedSplitScenes,
+        step3ScriptConfirmed = true,
+        audioTranslateState = AudioTranslateUiState.Error("Timeout")
+      )
+    )
+
+    // Step 3 completed with non-blank scripts unlocks Step 4
     assertEquals(
       4,
       StudioViewModel.computeMaxUnlockedStep(
         hasSelectedVideo = true,
         aiState = AiUiState.Success("Split Ready", "1 Part", "Done"),
-        scenes = splitScenes,
-        step3ScriptConfirmed = true
+        scenes = narratedSplitScenes,
+        step3ScriptConfirmed = true,
+        audioTranslateState = AudioTranslateUiState.Completed(partsCount = 1, extractedCount = 1)
+      )
+    )
+
+    // Step 4 Dubbing in progress or Error keeps Step 5 locked even if stale dubbedParts exist
+    assertEquals(
+      4,
+      StudioViewModel.computeMaxUnlockedStep(
+        hasSelectedVideo = true,
+        aiState = AiUiState.Success("Split Ready", "1 Part", "Done"),
+        scenes = narratedSplitScenes,
+        step3ScriptConfirmed = true,
+        audioTranslateState = AudioTranslateUiState.Completed(partsCount = 1, extractedCount = 1),
+        hasDubbedParts = true,
+        dubbingState = DubbingUiState.Dubbing(50, "Dubbing...")
       )
     )
     assertEquals(
       4,
       StudioViewModel.computeMaxUnlockedStep(
         hasSelectedVideo = true,
-        scenes = splitScenes,
-        audioTranslateState = AudioTranslateUiState.Completed(partsCount = 1, extractedCount = 1)
+        aiState = AiUiState.Success("Split Ready", "1 Part", "Done"),
+        scenes = narratedSplitScenes,
+        step3ScriptConfirmed = true,
+        audioTranslateState = AudioTranslateUiState.Completed(partsCount = 1, extractedCount = 1),
+        hasDubbedParts = true,
+        dubbingState = DubbingUiState.Error("TTS error")
       )
     )
 
-    // Step 4 completed (dubbedParts / Completed / Rendering) -> Step 5 unlocked
+    // Step 4 Completed + hasDubbedParts unlocks Step 5
     assertEquals(
       5,
       StudioViewModel.computeMaxUnlockedStep(
         hasSelectedVideo = true,
-        scenes = splitScenes,
+        aiState = AiUiState.Success("Split Ready", "1 Part", "Done"),
+        scenes = narratedSplitScenes,
         step3ScriptConfirmed = true,
+        audioTranslateState = AudioTranslateUiState.Completed(partsCount = 1, extractedCount = 1),
         hasDubbedParts = true,
         dubbingState = DubbingUiState.Completed(partsCount = 1)
-      )
-    )
-    assertEquals(
-      5,
-      StudioViewModel.computeMaxUnlockedStep(
-        hasSelectedVideo = true,
-        scenes = splitScenes,
-        step3ScriptConfirmed = true,
-        renderState = RenderUiState.Rendering(progressPercent = 40, statusText = "Combining...")
       )
     )
 
@@ -193,12 +268,137 @@ class ExampleUnitTest {
       )
     )
 
-    // Localized Burmese & English lock messages
+    // Localized Burmese & English lock and busy messages
     assertTrue(StudioViewModel.stepLockMessage(2, AppLanguage.MY).contains("Step 1"))
     assertTrue(StudioViewModel.stepLockMessage(3, AppLanguage.MY).contains("Step 2"))
     assertTrue(StudioViewModel.stepLockMessage(4, AppLanguage.MY).contains("Step 3"))
     assertTrue(StudioViewModel.stepLockMessage(5, AppLanguage.MY).contains("Step 4"))
     assertTrue(StudioViewModel.stepLockMessage(2, AppLanguage.EN).contains("Step 1"))
     assertTrue(StudioViewModel.stepLockMessage(5, AppLanguage.EN).contains("Step 4"))
+    assertTrue(StudioViewModel.activeJobBlockedMessage(AppLanguage.EN).contains("Cancel"))
+    assertTrue(StudioViewModel.activeJobBlockedMessage(AppLanguage.MY).contains("Cancel"))
+  }
+
+  @Test
+  fun backNavigationHandlesTabsSequentialStepsAndActiveJobs() {
+    // Non-Studio tab returns to Studio keeping current step
+    val historyOutcome = StudioViewModel.computeBackNavigation(
+      StudioUiState(activeTab = AppTab.HISTORY, studioStep = 3)
+    )
+    assertTrue(historyOutcome.consumed)
+    assertEquals(AppTab.STUDIO, historyOutcome.nextTab)
+    assertEquals(3, historyOutcome.nextStep)
+    assertFalse(historyOutcome.blockedByActiveJob)
+
+    // Sequential 5 -> 4 -> 3 -> 2 -> 1 -> exit
+    for (step in 5 downTo 2) {
+      val outcome = StudioViewModel.computeBackNavigation(
+        StudioUiState(activeTab = AppTab.STUDIO, studioStep = step)
+      )
+      assertTrue(outcome.consumed)
+      assertEquals(step - 1, outcome.nextStep)
+      assertFalse(outcome.blockedByActiveJob)
+    }
+
+    val exitOutcome = StudioViewModel.computeBackNavigation(
+      StudioUiState(activeTab = AppTab.STUDIO, studioStep = 1)
+    )
+    assertFalse(exitOutcome.consumed)
+
+    // Active jobs on any step block back navigation
+    val busyStates = listOf(
+      StudioUiState(studioStep = 2, aiState = AiUiState.Loading("Splitting")),
+      StudioUiState(studioStep = 3, audioTranslateState = AudioTranslateUiState.Processing(20, "Extracting")),
+      StudioUiState(studioStep = 3, retranscribingPartId = 2),
+      StudioUiState(studioStep = 4, dubbingState = DubbingUiState.Dubbing(50, "Dubbing")),
+      StudioUiState(studioStep = 5, renderState = RenderUiState.Rendering(75, "Combining"))
+    )
+    busyStates.forEach { busy ->
+      assertTrue(busy.isActiveJobRunning)
+      val outcome = StudioViewModel.computeBackNavigation(busy)
+      assertTrue(outcome.consumed)
+      assertTrue(outcome.blockedByActiveJob)
+      assertEquals(busy.studioStep, outcome.nextStep)
+    }
+  }
+
+  @Test
+  fun geminiModelsUseBoundedThinkingSplitTimeoutsAndSafeFailoverRules() {
+    assertEquals("gemini-4-hydrogen", RecapAiRepository.PRIMARY_MODEL)
+    assertEquals("gemini-3.5-flash-lite", RecapAiRepository.FALLBACK_MODEL)
+    assertEquals(ThinkingLevel.LOW, RecapAiRepository.thinkingLevelForModel(RecapAiRepository.PRIMARY_MODEL))
+    assertEquals(ThinkingLevel.MINIMAL, RecapAiRepository.thinkingLevelForModel(RecapAiRepository.FALLBACK_MODEL))
+    assertEquals("LOW", RecapAiRepository.thinkingLevelNameForModel("gemini-4-hydrogen"))
+    assertEquals("MINIMAL", RecapAiRepository.thinkingLevelNameForModel("gemini-3.5-flash-lite"))
+    assertEquals(60_000L, RecapAiRepository.PRIMARY_TIMEOUT_MS + RecapAiRepository.FALLBACK_TIMEOUT_MS)
+    assertEquals(8192, RecapAiRepository.STRUCTURED_MAX_OUTPUT_TOKENS)
+
+    // Transient overload/rate-limit/deprecated errors SHOULD trigger failover
+    assertTrue(RecapAiRepository.isTransientBusyError(429, "Too many requests"))
+    assertTrue(RecapAiRepository.isTransientBusyError(503, "This model is currently experiencing high demand"))
+    assertTrue(RecapAiRepository.isTransientBusyError(-1, "RESOURCE_EXHAUSTED"))
+    assertTrue(RecapAiRepository.isModelUnavailableOrBusyError(404, "Model not found"))
+    assertTrue(RecapAiRepository.isModelUnavailableOrBusyError(-1, "no longer available to new users"))
+
+    // Non-transient client/auth/App Check errors MUST NEVER fail over silently
+    assertTrue(RecapAiRepository.isNonTransientClientOrAuthError(400, "Invalid thinking level"))
+    assertTrue(RecapAiRepository.isNonTransientClientOrAuthError(403, "App Check token is invalid"))
+    assertTrue(RecapAiRepository.isNonTransientClientOrAuthError(-1, "HTTP 403 App Check unavailable"))
+    assertFalse(RecapAiRepository.isTransientBusyError(400, "Invalid request"))
+    assertFalse(RecapAiRepository.isTransientBusyError(403, "App Check failed: unavailable"))
+    assertFalse(RecapAiRepository.isModelUnavailableOrBusyError(403, "HTTP 403 App Check error"))
+    assertFalse(RecapAiRepository.isModelUnavailableOrBusyError(401, "API key not valid"))
+  }
+
+  @Test
+  fun step3OriginalTranscriptionPreservesExistingBurmeseNarration() {
+    val existing = listOf(
+      ScenePart(
+        id = 1,
+        startSec = 0L,
+        endSec = 20L,
+        originalText = "Old EN 1",
+        burmeseText = "အခန်း ၁ မြန်မာစာသား",
+        splitVideoPath = "/tmp/p1.mp4"
+      ),
+      ScenePart(
+        id = 2,
+        startSec = 20L,
+        endSec = 40L,
+        originalText = "",
+        burmeseText = "အခန်း ၂ မြန်မာစာသား",
+        splitVideoPath = "/tmp/p2.mp4"
+      )
+    )
+
+    // Batch update updates matched part without wiping either part's Burmese narration
+    val afterBatch = StudioViewModel.mergeOriginalTranscriptionPreservingBurmese(
+      existingScenes = existing,
+      transcribedParts = listOf(
+        GeneratedSceneScript(partNumber = 1, originalSummary = "Freeze! Drop the weapon.", burmeseNarration = "")
+      ),
+      fallbackByIndex = false
+    )
+    assertEquals("Freeze! Drop the weapon.", afterBatch[0].originalText)
+    assertEquals("အခန်း ၁ မြန်မာစာသား", afterBatch[0].burmeseText)
+    assertEquals("", afterBatch[1].originalText)
+    assertEquals("အခန်း ၂ မြန်မာစာသား", afterBatch[1].burmeseText)
+
+    // Full completion attaches audio paths and keeps existing Burmese text intact
+    val afterComplete = StudioViewModel.mergeOriginalTranscriptionPreservingBurmese(
+      existingScenes = afterBatch,
+      transcribedParts = listOf(
+        GeneratedSceneScript(partNumber = 1, originalSummary = "Freeze! Drop the weapon.", burmeseNarration = ""),
+        GeneratedSceneScript(partNumber = 2, originalSummary = "Nobody moves!", burmeseNarration = "")
+      ),
+      extractedAudioPathsByIndex = mapOf(0 to "/tmp/a1.wav", 1 to "/tmp/a2.wav"),
+      fallbackByIndex = true
+    )
+    assertEquals("Freeze! Drop the weapon.", afterComplete[0].originalText)
+    assertEquals("အခန်း ၁ မြန်မာစာသား", afterComplete[0].burmeseText)
+    assertEquals("/tmp/a1.wav", afterComplete[0].extractedAudioPath)
+    assertEquals("Nobody moves!", afterComplete[1].originalText)
+    assertEquals("အခန်း ၂ မြန်မာစာသား", afterComplete[1].burmeseText)
+    assertEquals("/tmp/a2.wav", afterComplete[1].extractedAudioPath)
   }
 }

@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Download
@@ -117,23 +116,12 @@ fun StudioStep5Screen(
             horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            OutlinedButton(
-                onClick = onBackToStep4,
-                border = BorderStroke(1.dp, StudioBorder),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("step5_back_button")
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(labels.btnBack, style = MaterialTheme.typography.labelMedium, color = Color.White)
-            }
+            StudioStepBackButton(
+                label = labels.btnBack,
+                isBusy = state.isActiveJobRunning,
+                testTag = "step5_back_button",
+                onClick = onBackToStep4
+            )
         }
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -174,7 +162,7 @@ fun StudioStep5Screen(
         // 2-Column Chunk Status Grid (live render % + Preview Clip buttons matching reference video)
         if (state.scenes.isNotEmpty()) {
             val pageSize = 12
-            var currentPage by remember(state.selectedVideoUri, state.scenes.size) { mutableIntStateOf(0) }
+            var currentPage by remember(state.selectedVideoUri) { mutableIntStateOf(0) }
             val totalPages = ((state.scenes.size + pageSize - 1) / pageSize).coerceAtLeast(1)
             val safePage = currentPage.coerceIn(0, totalPages - 1)
             val startIdx = safePage * pageSize

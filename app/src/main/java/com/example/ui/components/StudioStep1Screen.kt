@@ -523,7 +523,7 @@ private fun VideoSettingsSectionCard(
 
             Spacer(modifier = Modifier.height(4.dp))
 
-            val step2Locked = state.maxUnlockedStep < 2
+            val step2Locked = state.maxUnlockedStep < 2 || state.isActiveJobRunning
             GradientPrimaryButton(
                 text = labels.ctaNextStep2,
                 onClick = onNextStep2,

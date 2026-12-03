@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Lock
@@ -35,6 +36,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -65,6 +67,7 @@ import com.example.model.BlurMaskStyle
 import com.example.model.LocalizedLabels
 import com.example.ui.theme.StudioBg
 import com.example.ui.theme.StudioBgDeep
+import com.example.ui.theme.StudioBorder
 import com.example.ui.theme.StudioCard
 import com.example.ui.theme.StudioCardElevated
 import com.example.ui.theme.StudioCyan
@@ -351,9 +354,39 @@ fun GradientPrimaryButton(
 }
 
 @Composable
+fun StudioStepBackButton(
+    label: String,
+    isBusy: Boolean,
+    testTag: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val contentColor = if (isBusy) StudioTextSecondary else Color.White
+    val borderColor = if (isBusy) Color(0xFF334155) else StudioBorder
+    OutlinedButton(
+        onClick = onClick,
+        border = BorderStroke(1.dp, borderColor),
+        shape = RoundedCornerShape(10.dp),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .testTag(testTag)
+    ) {
+        Icon(
+            imageVector = if (isBusy) Icons.Filled.Lock else Icons.AutoMirrored.Filled.ArrowBack,
+            contentDescription = label,
+            tint = contentColor,
+            modifier = Modifier.size(16.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(label, style = MaterialTheme.typography.labelMedium, color = contentColor)
+    }
+}
+
+@Composable
 fun StudioStepperBar(
     currentStep: Int,
     maxUnlockedStep: Int = 5,
+    isBusy: Boolean = false,
     labels: LocalizedLabels,
     onStepSelected: (Int) -> Unit
 ) {
@@ -382,6 +415,7 @@ fun StudioStepperBar(
             steps.forEachIndexed { idx, (stepNum, shortLabel) ->
                 val isLocked = stepNum > maxUnlockedStep
                 val isCurrent = currentStep == stepNum
+                val isBlockedByBusy = isBusy && !isCurrent
                 val isActiveOrDone = !isLocked && (currentStep >= stepNum || stepNum <= maxUnlockedStep)
                 StepperNode(
                     stepNumber = stepNum,
@@ -392,12 +426,14 @@ fun StudioStepperBar(
                     modifier = Modifier
                         .weight(1f)
                         .testTag("stepper_$stepNum"),
+                    isDimmed = isBlockedByBusy,
                     onClick = { onStepSelected(stepNum) }
                 )
                 if (idx < steps.lastIndex) {
                     val connectorUnlocked = stepNum < maxUnlockedStep
                     val connectorColor = when {
                         !connectorUnlocked -> Color(0xFF334155)
+                        isBusy -> Color(0xFF334155)
                         currentStep > stepNum && stepNum >= 3 -> StudioPurple
                         currentStep > stepNum -> StudioCyanLight
                         else -> StudioCyan.copy(alpha = 0.45f)
@@ -422,6 +458,7 @@ private fun StepperNode(
     isCurrent: Boolean,
     isLocked: Boolean,
     modifier: Modifier = Modifier,
+    isDimmed: Boolean = false,
     onClick: () -> Unit
 ) {
     Column(
@@ -440,6 +477,7 @@ private fun StepperNode(
                 .background(
                     when {
                         isLocked -> Brush.linearGradient(listOf(Color(0xFF1E293B), Color(0xFF1E293B)))
+                        isDimmed -> Brush.linearGradient(listOf(Color(0xFF1E293B), Color(0xFF1E293B)))
                         isActiveOrDone -> Brush.linearGradient(listOf(StudioCyanLight, StudioPurple))
                         else -> Brush.linearGradient(listOf(StudioCardElevated, StudioCardElevated))
                     }
@@ -447,7 +485,7 @@ private fun StepperNode(
                 .then(
                     when {
                         isCurrent -> Modifier.border(1.5.dp, Color.White.copy(alpha = 0.75f), CircleShape)
-                        isLocked -> Modifier.border(1.dp, Color(0xFF334155), CircleShape)
+                        isLocked || isDimmed -> Modifier.border(1.dp, Color(0xFF334155), CircleShape)
                         else -> Modifier
                     }
                 ),
@@ -465,7 +503,11 @@ private fun StepperNode(
                     text = stepNumber.toString(),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    color = if (isActiveOrDone) StudioBgDeep else StudioTextSecondary
+                    color = when {
+                        isDimmed -> StudioTextSecondary
+                        isActiveOrDone -> StudioBgDeep
+                        else -> StudioTextSecondary
+                    }
                 )
             }
         }
@@ -477,6 +519,7 @@ private fun StepperNode(
             color = when {
                 isLocked -> Color(0xFF64748B)
                 isCurrent -> Color.White
+                isDimmed -> Color(0xFF64748B)
                 isActiveOrDone -> StudioCyanLight
                 else -> StudioTextSecondary
             },
