@@ -55,7 +55,7 @@ class ExampleRobolectricTest {
     assertTrue(srt.contains("မင်္ဂလာပါ"))
   }
 
-  @OptIn(UnstableApi::class)
+  @androidx.annotation.OptIn(UnstableApi::class)
   @Test
   fun `media3 silence processor detects 3s plus silence and splits active video into 20s chunks`() {
     val sampleRate = 8000
@@ -65,7 +65,7 @@ class ExampleRobolectricTest {
     )
     val format = AudioProcessor.AudioFormat(sampleRate, 1, C.ENCODING_PCM_16BIT)
     processor.configure(format)
-    processor.flush()
+    processor.flush(AudioProcessor.StreamMetadata.DEFAULT)
 
     // 12 seconds of loud PCM audio (0..12s)
     val loudBuf = buildPcm16Buffer(sampleRate * 12, amplitude = 8000.toShort())

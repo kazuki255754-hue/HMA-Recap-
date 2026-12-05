@@ -497,4 +497,126 @@ class ExampleUnitTest {
     assertTrue(myLabels.sec3Title.contains("မြန်မာ"))
     assertTrue(myLabels.btnExtractTranslate.contains("မြန်မာအသံစာသား"))
   }
+
+  @Test
+  fun wsolaTimeCompressionAt48kHzProducesExactSmoothNonBuzzingWaveform() {
+    val sampleRate = 48_000
+    // Simulate a 2.4-second 160 Hz harmonic voiced speech tone at 48 kHz
+    val inputLen = (sampleRate * 2.4).toInt()
+    val input = FloatArray(inputLen) { i ->
+      val phase = 2.0 * PI * 160.0 * i / sampleRate
+      (0.45 * sin(phase) + 0.15 * sin(2.0 * phase)).toFloat()
+    }
+
+    // Single-pass ratio (~1.26x) and two-stage ratio (>1.42x)
+    val targets = listOf((sampleRate * 1.9).toInt(), (sampleRate * 1.4).toInt())
+    for (targetLen in targets) {
+      val fitted = VoiceoverManager.fitNarrationDurationWsola(
+        input = input,
+        targetLength = targetLen,
+        sampleRate = sampleRate
+      )
+      assertEquals(targetLen, fitted.size)
+
+      var sumSq = 0.0
+      var maxAbs = 0f
+      var maxStepDiff = 0f
+      val margin = (sampleRate * 0.05).toInt()
+      for (i in margin until (fitted.size - margin)) {
+        val v = fitted[i]
+        assertFalse("Sample must be finite", v.isNaN() || v.isInfinite())
+        val a = kotlin.math.abs(v)
+        if (a > maxAbs) maxAbs = a
+        sumSq += v * v
+        val diff = kotlin.math.abs(v - fitted[i - 1])
+        if (diff > maxStepDiff) maxStepDiff = diff
+      }
+      val rms = kotlin.math.sqrt(sumSq / (fitted.size - 2 * margin))
+      assertTrue("Fitted RMS ($rms) should preserve voice energy without dropouts", rms > 0.25)
+      assertTrue("Fitted peak ($maxAbs) must stay below clipping", maxAbs <= 0.85f)
+      assertTrue(
+        "Sample-to-sample step ($maxStepDiff) must remain smooth without OLA boundary clicks",
+        maxStepDiff < 0.06f
+      )
+    }
+  }
+
+  @Test
+  fun step4PartSyncPlanMatchesVoiceWithinBoundsAndRespectsManualOverride() {
+    // 25s Burmese speech on 20s clip -> slows video cleanly (~0.79x -> ~25.18s)
+    val slowPlan = VoiceoverManager.computePartSyncPlan(
+      sourceVideoDurationMs = 20_000L,
+      narrationDurationMs = 25_000L,
+      autoSyncEnabled = true,
+      manualSpeedOverride = null
+    )
+    assertTrue(slowPlan.isAutoSynced)
+    assertTrue("Expected ~0.79x, got ${slowPlan.speedFactor}", slowPlan.speedFactor in 0.78f..0.81f)
+    assertTrue("Output duration ${slowPlan.outputDurationMs} should match voice+margin", slowPlan.outputDurationMs in 24_900L..25_400L)
+
+    // 13s Burmese speech on 20s clip -> speeds up video cleanly (~1.52x -> ~13.18s)
+    val fastPlan = VoiceoverManager.computePartSyncPlan(
+      sourceVideoDurationMs = 20_000L,
+      narrationDurationMs = 13_000L,
+      autoSyncEnabled = true,
+      manualSpeedOverride = null
+    )
+    assertTrue(fastPlan.isAutoSynced)
+    assertTrue("Expected ~1.52x, got ${fastPlan.speedFactor}", fastPlan.speedFactor in 1.49f..1.54f)
+    assertTrue("Output duration ${fastPlan.outputDurationMs} should match short voice", fastPlan.outputDurationMs in 13_000L..13_400L)
+
+    // Extreme narration durations clamp strictly to 0.65x..1.60x
+    val minClamped = VoiceoverManager.computePartSyncPlan(20_000L, 45_000L, autoSyncEnabled = true, manualSpeedOverride = null)
+    assertEquals(0.65f, minClamped.speedFactor, 0.001f)
+    assertEquals(30_769L, minClamped.outputDurationMs)
+
+    val maxClamped = VoiceoverManager.computePartSyncPlan(20_000L, 8_000L, autoSyncEnabled = true, manualSpeedOverride = null)
+    assertEquals(1.60f, maxClamped.speedFactor, 0.001f)
+    assertEquals(12_500L, maxClamped.outputDurationMs)
+
+    // Manual override supersedes Auto Sync and clamps to 0.65x..1.60x
+    val manualPlan = VoiceoverManager.computePartSyncPlan(20_000L, 25_000L, autoSyncEnabled = true, manualSpeedOverride = 1.25f)
+    assertFalse(manualPlan.isAutoSynced)
+    assertEquals(1.25f, manualPlan.speedFactor, 0.001f)
+    assertEquals(16_000L, manualPlan.outputDurationMs)
+
+    // Disabled auto-sync with no manual override returns 1.0x
+    val disabledPlan = VoiceoverManager.computePartSyncPlan(20_000L, 25_000L, autoSyncEnabled = false, manualSpeedOverride = null)
+    assertFalse(disabledPlan.isAutoSynced)
+    assertEquals(1.0f, disabledPlan.speedFactor, 0.001f)
+    assertEquals(20_000L, disabledPlan.outputDurationMs)
+
+    // Single-part redub blocks back navigation / concurrent jobs
+    assertTrue(StudioViewModel.isActiveJobRunning(redubbingPartId = 2))
+  }
+
+  @Test
+  fun wsolaBgmTimeScalingStretchesAndCompressesCleanlyAt48kHz() {
+    val sampleRate = 48_000
+    val inputLen = (sampleRate * 1.5).toInt()
+    val input = FloatArray(inputLen) { i ->
+      (0.35 * sin(2.0 * PI * 220.0 * i / sampleRate)).toFloat()
+    }
+
+    // Stretch to 1.54x (0.65x video) and compress to 0.625x (1.60x video)
+    val targets = listOf((inputLen * 1.54).toInt(), (inputLen * 0.625).toInt())
+    for (targetLen in targets) {
+      val scaled = VoiceoverManager.fitAudioDurationWsola(input, targetLen, sampleRate)
+      assertEquals(targetLen, scaled.size)
+
+      var sumSq = 0.0
+      var maxAbs = 0f
+      val margin = (sampleRate * 0.05).toInt()
+      for (i in margin until (scaled.size - margin)) {
+        val v = scaled[i]
+        assertFalse(v.isNaN() || v.isInfinite())
+        val a = kotlin.math.abs(v)
+        if (a > maxAbs) maxAbs = a
+        sumSq += v * v
+      }
+      val rms = kotlin.math.sqrt(sumSq / (scaled.size - 2 * margin))
+      assertTrue("Scaled BGM RMS ($rms) should preserve energy", rms > 0.18)
+      assertTrue("Scaled BGM peak ($maxAbs) must stay below 0.8", maxAbs <= 0.8f)
+    }
+  }
 }

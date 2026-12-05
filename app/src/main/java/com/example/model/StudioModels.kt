@@ -109,12 +109,12 @@ data class VoicePersona(
 )
 
 val StudioVoiceCatalog = listOf(
-    VoicePersona("Charon", "Charon (ယောက်ျားလေး ၁ • Default)", "M1", "အသံဩဇာရှိ (Deep Recap)", VoiceGender.MALE, 0.84f, "deep, authoritative, resonant adult male movie narrator", fallbackPitch = 0.68f),
-    VoicePersona("Orus", "Orus (ယောက်ျားလေး ၂)", "M2", "တည်ငြိမ်လေးနက် (Firm Baritone)", VoiceGender.MALE, 0.86f, "firm, warm, grounded adult male baritone storyteller", fallbackPitch = 0.71f),
-    VoicePersona("Alnilam", "Alnilam (ယောက်ျားလေး ၃)", "M3", "အသံခိုင်မာ (Cinema Bass)", VoiceGender.MALE, 0.82f, "rich, low-pitched cinematic adult male bass narrator", fallbackPitch = 0.66f),
-    VoicePersona("Fenrir", "Fenrir (ယောက်ျားလေး ၄)", "M4", "စိတ်လှုပ်ရှားဖွယ် (Dramatic)", VoiceGender.MALE, 0.89f, "dramatic, intense, expressive adult male film narrator", fallbackPitch = 0.72f),
-    VoicePersona("Iapetus", "Iapetus (ယောက်ျားလေး ၅)", "M5", "ကြည်လင်တည်ငြိမ် (Clear Male)", VoiceGender.MALE, 0.92f, "clear, articulate adult male documentary narrator", fallbackPitch = 0.74f),
-    VoicePersona("Puck", "Puck (ယောက်ျားလေး ၆)", "M6", "သွက်လက်ကြည်လင် (Upbeat)", VoiceGender.MALE, 0.95f, "energetic, crisp, upbeat male movie narrator", fallbackPitch = 0.76f),
+    VoicePersona("Charon", "Charon (ယောက်ျားလေး ၁ • Default)", "M1", "အသံဩဇာရှိ (Deep Recap)", VoiceGender.MALE, 0.84f, "deep, authoritative, resonant adult male movie narrator", fallbackPitch = 0.75f),
+    VoicePersona("Orus", "Orus (ယောက်ျားလေး ၂)", "M2", "တည်ငြိမ်လေးနက် (Firm Baritone)", VoiceGender.MALE, 0.86f, "firm, warm, grounded adult male baritone storyteller", fallbackPitch = 0.76f),
+    VoicePersona("Alnilam", "Alnilam (ယောက်ျားလေး ၃)", "M3", "အသံခိုင်မာ (Cinema Bass)", VoiceGender.MALE, 0.82f, "rich, low-pitched cinematic adult male bass narrator", fallbackPitch = 0.74f),
+    VoicePersona("Fenrir", "Fenrir (ယောက်ျားလေး ၄)", "M4", "စိတ်လှုပ်ရှားဖွယ် (Dramatic)", VoiceGender.MALE, 0.89f, "dramatic, intense, expressive adult male film narrator", fallbackPitch = 0.76f),
+    VoicePersona("Iapetus", "Iapetus (ယောက်ျားလေး ၅)", "M5", "ကြည်လင်တည်ငြိမ် (Clear Male)", VoiceGender.MALE, 0.92f, "clear, articulate adult male documentary narrator", fallbackPitch = 0.77f),
+    VoicePersona("Puck", "Puck (ယောက်ျားလေး ၆)", "M6", "သွက်လက်ကြည်လင် (Upbeat)", VoiceGender.MALE, 0.95f, "energetic, crisp, upbeat male movie narrator", fallbackPitch = 0.78f),
     VoicePersona("Kore", "Kore (မိန်းကလေး ၁)", "F1", "ပြတ်သားတည်ငြိမ် (Firm)", VoiceGender.FEMALE, 1.06f, "clear, confident, steady female movie narrator", fallbackPitch = 1.06f),
     VoicePersona("Aoede", "Aoede (မိန်းကလေး ၂)", "F2", "နူးညံ့သာယာ (Breezy)", VoiceGender.FEMALE, 1.14f, "warm, gentle, melodious female storyteller", fallbackPitch = 1.14f),
     VoicePersona("Leda", "Leda (မိန်းကလေး ၃)", "F3", "နုပျိုသွက်လက် (Youthful)", VoiceGender.FEMALE, 1.22f, "youthful, lively, expressive female film recap narrator", fallbackPitch = 1.22f)
@@ -127,6 +127,9 @@ data class TimeRangeMs(
     val durationMs: Long get() = (endMs - startMs).coerceAtLeast(0L)
 }
 
+const val MIN_VIDEO_SPEED = 0.65f
+const val MAX_VIDEO_SPEED = 1.60f
+
 data class ScenePart(
     val id: Int,
     val startSec: Long,
@@ -135,7 +138,10 @@ data class ScenePart(
     val burmeseText: String = "",
     val sourceSegments: List<TimeRangeMs> = emptyList(),
     val splitVideoPath: String? = null,
-    val extractedAudioPath: String? = null
+    val extractedAudioPath: String? = null,
+    val manualVideoSpeed: Float? = null,
+    val appliedVideoSpeed: Float = 1.0f,
+    val narrationDurationMs: Long = 0L
 ) {
     val durationSec: Long get() = (endSec - startSec).coerceAtLeast(1L)
     val startFormatted: String get() = formatDurationMmSs(startSec)
@@ -171,7 +177,9 @@ data class RenderedMp4Part(
     val outputUri: Uri,
     val filePath: String,
     val fileName: String,
-    val fileSizeMb: String
+    val fileSizeMb: String,
+    val videoSpeed: Float = 1.0f,
+    val isAutoSpeedSynced: Boolean = false
 )
 
 sealed interface RenderUiState {

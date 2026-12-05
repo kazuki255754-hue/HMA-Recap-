@@ -12,13 +12,18 @@ import android.util.Base64
 import android.util.Log
 import com.example.ensureFirebaseInitialized
 import com.example.model.AudioMixSettings
+import com.example.model.MAX_VIDEO_SPEED
+import com.example.model.MIN_VIDEO_SPEED
 import com.example.model.VoiceGender
 import com.example.model.VoicePersona
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.PublicPreviewAPI
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.SpeechConfig
 import com.google.firebase.ai.type.Voice
 import com.google.firebase.ai.type.generationConfig
@@ -53,7 +58,7 @@ import kotlin.math.sqrt
 import kotlin.math.tanh
 
 private const val TAG = "VoiceoverManager"
-private const val MASTER_SAMPLE_RATE = 24000
+private const val MASTER_SAMPLE_RATE = 48000
 
 data class VoiceSynthesisResult(
     val file: File?,
@@ -376,10 +381,11 @@ class VoiceoverManager(context: Context) {
                 var lastErr: Exception? = null
                 var resultPair: Pair<ByteArray, String>? = null
                 for (modelId in firebaseTtsModels) {
-                    for (attempt in 1..2) {
+                    val maxAttempts = 4
+                    for (attempt in 1..maxAttempts) {
                         try {
                             val model = getGeminiTtsModel(persona.id, modelId)
-                            val response = withTimeout(30_000L) {
+                            val response = withTimeout(35_000L) {
                                 model.generateContent(prompt)
                             }
                             val audioPart = response.inlineDataParts.firstOrNull {
@@ -391,10 +397,13 @@ class VoiceoverManager(context: Context) {
                                 break
                             }
                             lastErr = IllegalStateException("Gemini TTS returned empty audio payload")
+                            if (attempt < maxAttempts) {
+                                delay(1200L * attempt)
+                            }
                         } catch (e: TimeoutCancellationException) {
                             lastErr = e
-                            if (attempt < 2) {
-                                delay(600L)
+                            if (attempt < maxAttempts) {
+                                delay(1500L shl (attempt - 1))
                                 continue
                             }
                         } catch (e: CancellationException) {
@@ -402,11 +411,18 @@ class VoiceoverManager(context: Context) {
                         } catch (e: Exception) {
                             lastErr = e
                             val msg = e.message.orEmpty()
-                            if (isNonTransientClientOrAuthError(-1, msg) || !isModelUnavailableOrBusyError(-1, msg)) {
+                            if (isNonTransientClientOrAuthError(-1, msg)) {
                                 throw e
                             }
-                            if (attempt < 2) {
-                                delay(800L)
+                            val isRetryable = e is RequestTimeoutException ||
+                                e is QuotaExceededException ||
+                                e is ServerException ||
+                                isModelUnavailableOrBusyError(-1, msg)
+                            if (!isRetryable) {
+                                throw e
+                            }
+                            if (attempt < maxAttempts) {
+                                delay(1500L shl (attempt - 1))
                             }
                         }
                     }
@@ -477,7 +493,7 @@ class VoiceoverManager(context: Context) {
         )
         var lastError: Exception? = null
         for ((modelIndex, modelId) in modelCandidates.withIndex()) {
-            val maxAttempts = if (modelIndex == 0) 2 else 1
+            val maxAttempts = if (modelIndex == 0) 3 else 2
             for (attempt in 1..maxAttempts) {
                 var conn: HttpURLConnection? = null
                 try {
@@ -616,8 +632,12 @@ class VoiceoverManager(context: Context) {
             val channelsMatch = Regex("""channels=(\d+)""").find(mimeType)
             val channels = channelsMatch?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceIn(1, 2) ?: 1
 
-            // If audio/L16 is big-endian per RFC 2586 when explicitly specified, check endianness; Gemini returns little-endian L16
-            writeWavFromBytes(outputFile, bytes, sampleRate, channels)
+            val frameBytes = channels * 2
+            val alignedSize = bytes.size - (bytes.size % frameBytes)
+            if (alignedSize <= 0) return false
+            val alignedPcm = if (alignedSize == bytes.size) bytes else bytes.copyOf(alignedSize)
+            // Gemini API emits little-endian L16 PCM
+            writeWavFromBytes(outputFile, alignedPcm, sampleRate, channels)
             return true
         }
 
@@ -817,12 +837,24 @@ class VoiceoverManager(context: Context) {
     }
 
     /**
-     * Studio-grade audio mastering for a 20s recap part:
+     * Measures trimmed natural speech duration in milliseconds at 48 kHz for speed-sync calculations.
+     */
+    suspend fun measureTrimmedSpeechDurationMs(narrationWavFile: File?): Long = withContext(Dispatchers.IO) {
+        if (narrationWavFile == null || !narrationWavFile.exists() || narrationWavFile.length() <= 44L) {
+            return@withContext 0L
+        }
+        val raw = readWavAsMonoResampledFloat(narrationWavFile, MASTER_SAMPLE_RATE)
+        val trimmed = trimSilencePcm(raw, MASTER_SAMPLE_RATE)
+        if (trimmed.isEmpty()) 0L else ((trimmed.size.toLong() * 1000L) / MASTER_SAMPLE_RATE)
+    }
+
+    /**
+     * Studio-grade 48 kHz audio mastering for a recap part:
      * 1) Decodes & trims leading/trailing silence from the synthesized Burmese voiceover
-     * 2) Pitch-preserving OLA time-fit if voiceover slightly exceeds target duration (no mid-word cutoff)
-     * 3) RMS broadcast normalization + soft-knee limiter on Burmese narration
-     * 4) Smooth envelope Auto-Ducking mix with original movie audio/SFX bed
-     * 5) 15ms anti-click boundary fade-in/fade-out for seamless concatenation
+     * 2) Pitch-preserving WSOLA time-fit if voiceover exceeds target duration (zero grain buzz)
+     * 3) Peak-safe RMS broadcast normalization (no harmonic clipping fuzz)
+     * 4) Pitch-preserving WSOLA stretch/compress of original movie BGM/SFX to match speed-adjusted clip
+     * 5) Smooth envelope Auto-Ducking mix + 15ms anti-click boundary fades
      */
     suspend fun masterPartAudioWav(
         narrationWavFile: File?,
@@ -844,12 +876,12 @@ class VoiceoverManager(context: Context) {
         val fittedNarration = if (trimmedNarration.isNotEmpty()) {
             val maxAllowedSamples = (totalSamples - (MASTER_SAMPLE_RATE * 0.12f).toInt()).coerceAtLeast(MASTER_SAMPLE_RATE / 2)
             val timeFitted = if (trimmedNarration.size > maxAllowedSamples) {
-                olaTimeCompress(trimmedNarration, maxAllowedSamples, MASTER_SAMPLE_RATE)
+                fitNarrationDurationWsola(trimmedNarration, maxAllowedSamples, MASTER_SAMPLE_RATE)
             } else {
                 trimmedNarration
             }
             val voiceGain = (mixSettings.narrationGainPercent / 100f).coerceIn(0.6f, 1.8f)
-            normalizeAndLimitVoice(timeFitted, targetRms = 0.22f * voiceGain)
+            normalizeAndLimitVoice(timeFitted, targetRms = 0.145f * voiceGain, maxBoost = 3.2f)
         } else {
             FloatArray(0)
         }
@@ -861,7 +893,12 @@ class VoiceoverManager(context: Context) {
             originalAudioWavFile.length() > 44L
         ) {
             val loaded = readWavAsMonoResampledFloat(originalAudioWavFile, MASTER_SAMPLE_RATE)
-            if (loaded.isNotEmpty()) normalizeAndLimitVoice(loaded, targetRms = 0.16f) else FloatArray(0)
+            if (loaded.isNotEmpty()) {
+                val syncedBgm = fitAudioDurationWsola(loaded, totalSamples, MASTER_SAMPLE_RATE)
+                normalizeAndLimitVoice(syncedBgm, targetRms = 0.08f, maxBoost = 1.25f)
+            } else {
+                FloatArray(0)
+            }
         } else {
             FloatArray(0)
         }
@@ -880,8 +917,8 @@ class VoiceoverManager(context: Context) {
 
             val bg = if (i in rawOriginal.indices && origBedRatio > 0.005f) {
                 val duckFactor = if (voiceEnvelope.isNotEmpty()) {
-                    // Duck BGM smoothly to 26% of its bed level while narrator speaks
-                    1f - (0.74f * voiceEnvelope[i])
+                    // Duck BGM smoothly to 24% of its bed level while narrator speaks
+                    1f - (0.76f * voiceEnvelope[i])
                 } else {
                     1f
                 }
@@ -890,10 +927,12 @@ class VoiceoverManager(context: Context) {
                 0f
             }
 
-            // Soft limiter sum
+            // Clean peak-safe soft limiter only near ceiling
             val mixed = v + bg
-            master[i] = if (abs(mixed) > 0.85f) {
-                tanh(mixed.toDouble()).toFloat() * 0.96f
+            master[i] = if (abs(mixed) > 0.90f) {
+                val sign = if (mixed >= 0f) 1f else -1f
+                val excess = abs(mixed) - 0.90f
+                sign * (0.90f + 0.08f * tanh((excess / 0.25f).toDouble()).toFloat())
             } else {
                 mixed
             }
@@ -913,7 +952,7 @@ class VoiceoverManager(context: Context) {
 
     private fun trimSilencePcm(pcm: FloatArray, sampleRate: Int): FloatArray {
         if (pcm.isEmpty()) return pcm
-        val threshold = 0.012f
+        val threshold = 0.010f
         var start = 0
         while (start < pcm.size && abs(pcm[start]) < threshold) start++
         var end = pcm.lastIndex
@@ -926,60 +965,36 @@ class VoiceoverManager(context: Context) {
         return pcm.copyOfRange(paddedStart, paddedEnd + 1)
     }
 
-    /**
-     * Pitch-preserving Overlap-Add (OLA) time compression to cleanly fit slightly long
-     * Burmese narration inside the 20s segment without abrupt mid-word cutoffs or chipmunk pitch.
-     */
-    private fun olaTimeCompress(input: FloatArray, targetLength: Int, sampleRate: Int): FloatArray {
-        if (input.size <= targetLength || targetLength <= 0) return input
-        val winSize = (sampleRate * 0.045f).toInt().coerceIn(256, 2048) // 45ms Hann grain
-        val synthesisHop = winSize / 2
-        val speedRatio = (input.size.toDouble() / targetLength.toDouble()).coerceIn(1.0, 1.55)
-        val analysisHop = (synthesisHop * speedRatio).toInt().coerceAtLeast(synthesisHop + 1)
-
-        val out = FloatArray(targetLength)
-        val weightSum = FloatArray(targetLength)
-        val window = FloatArray(winSize) { i ->
-            (0.5 * (1.0 - kotlin.math.cos(2.0 * Math.PI * i / (winSize - 1)))).toFloat()
-        }
-
-        var inPos = 0
-        var outPos = 0
-        while (outPos < targetLength && inPos + winSize <= input.size) {
-            val len = minOf(winSize, targetLength - outPos)
-            for (i in 0 until len) {
-                val w = window[i]
-                out[outPos + i] += input[inPos + i] * w
-                weightSum[outPos + i] += w
-            }
-            inPos += analysisHop
-            outPos += synthesisHop
-        }
-
-        for (i in out.indices) {
-            if (weightSum[i] > 1e-4f) {
-                out[i] /= weightSum[i]
-            }
-        }
-        return out
-    }
-
-    private fun normalizeAndLimitVoice(pcm: FloatArray, targetRms: Float): FloatArray {
+    private fun normalizeAndLimitVoice(
+        pcm: FloatArray,
+        targetRms: Float,
+        maxBoost: Float = 3.5f
+    ): FloatArray {
         if (pcm.isEmpty()) return pcm
         var sumSq = 0.0
         var activeCount = 0
+        var peakAbs = 0f
         for (s in pcm) {
-            if (abs(s) > 0.01f) {
+            val absS = abs(s)
+            if (absS > peakAbs) peakAbs = absS
+            if (absS > 0.01f) {
                 sumSq += s * s
                 activeCount++
             }
         }
         if (activeCount < 64) return pcm
         val currentRms = sqrt(sumSq / activeCount.toDouble()).toFloat().coerceAtLeast(1e-4f)
-        val gain = (targetRms / currentRms).coerceIn(0.35f, 4.5f)
+        val rmsGain = (targetRms / currentRms).coerceIn(0.35f, maxBoost)
+        val peakSafeGain = if (peakAbs > 1e-4f) minOf(rmsGain, 0.88f / peakAbs) else rmsGain
         return FloatArray(pcm.size) { i ->
-            val scaled = pcm[i] * gain
-            if (abs(scaled) > 0.82f) tanh(scaled.toDouble()).toFloat() * 0.94f else scaled
+            val scaled = pcm[i] * peakSafeGain
+            if (abs(scaled) > 0.90f) {
+                val sign = if (scaled >= 0f) 1f else -1f
+                val excess = abs(scaled) - 0.90f
+                sign * (0.90f + 0.08f * tanh((excess / 0.25f).toDouble()).toFloat())
+            } else {
+                scaled
+            }
         }
     }
 
@@ -1067,10 +1082,25 @@ class VoiceoverManager(context: Context) {
                     val ratio = sampleRate.toDouble() / targetRate.toDouble()
                     FloatArray(outLen) { i ->
                         val srcPos = i * ratio
-                        val idx0 = srcPos.toInt().coerceIn(0, frameCount - 1)
-                        val idx1 = (idx0 + 1).coerceAtMost(frameCount - 1)
-                        val frac = (srcPos - idx0).toFloat()
-                        monoSrc[idx0] * (1f - frac) + monoSrc[idx1] * frac
+                        val idx1 = srcPos.toInt().coerceIn(0, frameCount - 1)
+                        val t = (srcPos - idx1).toFloat()
+                        val idx0 = (idx1 - 1).coerceAtLeast(0)
+                        val idx2 = (idx1 + 1).coerceAtMost(frameCount - 1)
+                        val idx3 = (idx1 + 2).coerceAtMost(frameCount - 1)
+                        val y0 = monoSrc[idx0]
+                        val y1 = monoSrc[idx1]
+                        val y2 = monoSrc[idx2]
+                        val y3 = monoSrc[idx3]
+                        // 4-point Catmull-Rom cubic interpolation avoids stair-step aliasing grit
+                        val t2 = t * t
+                        val t3 = t2 * t
+                        val sample = 0.5f * (
+                            (2f * y1) +
+                                (-y0 + y2) * t +
+                                (2f * y0 - 5f * y1 + 4f * y2 - y3) * t2 +
+                                (-y0 + 3f * y1 - 3f * y2 + y3) * t3
+                            )
+                        sample.coerceIn(-1f, 1f)
                     }
                 }
             }
@@ -1156,7 +1186,50 @@ class VoiceoverManager(context: Context) {
         }
     }
 
+    data class PartSpeedSyncPlan(
+        val speedFactor: Float,
+        val outputDurationMs: Long,
+        val isAutoSynced: Boolean
+    )
+
     companion object {
+        /**
+         * Computes the target playback speed factor (`0.65x..1.60x`) and matched output duration
+         * for a recap part given its source clip duration and measured natural Burmese voice length.
+         */
+        fun computePartSyncPlan(
+            sourceVideoDurationMs: Long,
+            narrationDurationMs: Long,
+            autoSyncEnabled: Boolean,
+            manualSpeedOverride: Float?
+        ): PartSpeedSyncPlan {
+            val safeSourceMs = sourceVideoDurationMs.coerceAtLeast(1000L)
+            val clampedManual = manualSpeedOverride?.coerceIn(MIN_VIDEO_SPEED, MAX_VIDEO_SPEED)
+            val (effectiveSpeed, isAuto) = when {
+                clampedManual != null -> {
+                    val snapped = if (abs(clampedManual - 1.0f) < 0.015f) 1.0f else clampedManual
+                    snapped to false
+                }
+                autoSyncEnabled && narrationDurationMs >= 800L -> {
+                    // Add 180ms breathing room for start/end boundary fades
+                    val desiredOutMs = (narrationDurationMs + 180L).coerceAtLeast(1000L)
+                    val raw = (safeSourceMs.toFloat() / desiredOutMs.toFloat())
+                        .coerceIn(MIN_VIDEO_SPEED, MAX_VIDEO_SPEED)
+                    val snapped = if (abs(raw - 1.0f) < 0.015f) 1.0f else raw
+                    snapped to true
+                }
+                else -> 1.0f to false
+            }
+            val outputMs = kotlin.math.round(safeSourceMs.toDouble() / effectiveSpeed.toDouble())
+                .toLong()
+                .coerceAtLeast(1000L)
+            return PartSpeedSyncPlan(
+                speedFactor = effectiveSpeed,
+                outputDurationMs = outputMs,
+                isAutoSynced = isAuto
+            )
+        }
+
         /**
          * Shifts both fundamental pitch and vocal-tract formants downward by [shiftFactor]
          * (e.g., 0.68f for deep baritone male) while preserving exact speaking duration via WSOLA.
@@ -1178,23 +1251,87 @@ class VoiceoverManager(context: Context) {
                 input[idx0] * (1f - frac) + input[idx1] * frac
             }
 
-            val compressed = wsolaTimeCompress(pitched, input.size, sampleRate)
+            val compressed = wsolaTimeScale(pitched, input.size, sampleRate)
             return applyBaritoneWarmthFilter(compressed, sampleRate)
         }
 
-        private fun wsolaTimeCompress(
+        internal fun fitNarrationDurationWsola(
             input: FloatArray,
             targetLength: Int,
             sampleRate: Int
         ): FloatArray {
+            if (input.size <= targetLength || targetLength <= 256) {
+                return if (input.size > targetLength && targetLength > 0) input.copyOf(targetLength) else input
+            }
+            val maxNaturalSamples = (targetLength.toDouble() * 1.80).toInt().coerceAtLeast(targetLength)
+            val boundedInput = if (input.size > maxNaturalSamples) {
+                val truncated = input.copyOf(maxNaturalSamples)
+                val fadeLen = (sampleRate * 0.08f).toInt().coerceAtMost(truncated.size / 4)
+                for (i in 0 until fadeLen) {
+                    truncated[truncated.lastIndex - i] *= (i.toFloat() / fadeLen.toFloat())
+                }
+                truncated
+            } else {
+                input
+            }
+            val ratio = boundedInput.size.toDouble() / targetLength.toDouble()
+            return if (ratio > 1.42) {
+                val midLength = kotlin.math.sqrt(boundedInput.size.toDouble() * targetLength.toDouble())
+                    .toInt()
+                    .coerceIn(targetLength + 1, boundedInput.size - 1)
+                val pass1 = wsolaTimeScale(boundedInput, midLength, sampleRate)
+                wsolaTimeScale(pass1, targetLength, sampleRate)
+            } else {
+                wsolaTimeScale(boundedInput, targetLength, sampleRate)
+            }
+        }
+
+        /**
+         * Pitch-preserving time-scaling (both stretch and compression) for original movie BGM/SFX tracks
+         * so background sound aligns smoothly with speed-adjusted video clips without pitch shifts.
+         */
+        internal fun fitAudioDurationWsola(
+            input: FloatArray,
+            targetLength: Int,
+            sampleRate: Int
+        ): FloatArray {
+            if (input.isEmpty() || targetLength <= 256) return input
+            val diffRatio = kotlin.math.abs(input.size - targetLength).toDouble() / targetLength.toDouble()
+            if (diffRatio < 0.015) {
+                return if (input.size == targetLength) input else FloatArray(targetLength) { i ->
+                    if (i < input.size) input[i] else 0f
+                }
+            }
+            val ratio = targetLength.toDouble() / input.size.toDouble()
+            return if (ratio < 0.70 || ratio > 1.42) {
+                val midLength = kotlin.math.sqrt(input.size.toDouble() * targetLength.toDouble())
+                    .toInt()
+                    .coerceAtLeast(minOf(input.size, targetLength) + 1)
+                val pass1 = wsolaTimeScale(input, midLength, sampleRate)
+                wsolaTimeScale(pass1, targetLength, sampleRate)
+            } else {
+                wsolaTimeScale(input, targetLength, sampleRate)
+            }
+        }
+
+        private fun wsolaTimeScale(
+            input: FloatArray,
+            targetLength: Int,
+            sampleRate: Int
+        ): FloatArray {
+            if (input.size == targetLength) return input
             val rawWin = (sampleRate * 0.040f).toInt().coerceIn(256, 2048)
             val winSize = rawWin and 1.inv() // even size for symmetric 50% Hann overlap
             val synHop = winSize / 2
-            if (input.size <= targetLength || input.size <= winSize + synHop || targetLength <= winSize) {
-                return if (input.size >= targetLength) input.copyOf(targetLength) else input
+            if (input.size <= winSize + synHop || targetLength <= winSize) {
+                return FloatArray(targetLength) { i ->
+                    if (i < input.size) input[i] else 0f
+                }
             }
 
-            val maxLag = (sampleRate * 0.010f).toInt().coerceIn(16, synHop)
+            val maxLag = (sampleRate * 0.009f).toInt().coerceIn(16, synHop)
+            val lagStep = if (sampleRate >= 40000) 2 else 1
+            val corrStep = if (sampleRate >= 40000) 3 else 2
             val hann = FloatArray(winSize) { i ->
                 (0.5 * (1.0 - kotlin.math.cos(2.0 * Math.PI * i / (winSize - 1)))).toFloat()
             }
@@ -1222,7 +1359,7 @@ class VoiceoverManager(context: Context) {
                 while (k < synHop) {
                     val v = input[naturalPos + k].toDouble()
                     natEnergy += v * v
-                    k += 2
+                    k += corrStep
                 }
 
                 val bestInPos = if (natEnergy < 1e-5) {
@@ -1242,14 +1379,14 @@ class VoiceoverManager(context: Context) {
                             val b = input[cand + j].toDouble()
                             dot += a * b
                             candEnergy += b * b
-                            j += 2
+                            j += corrStep
                         }
                         val score = if (candEnergy > 1e-7) dot / sqrt(candEnergy) else 0.0
                         if (score > bestScore) {
                             bestScore = score
                             bestPos = cand
                         }
-                        cand += 2
+                        cand += lagStep
                     }
                     bestPos
                 }
@@ -1274,16 +1411,16 @@ class VoiceoverManager(context: Context) {
 
         private fun applyBaritoneWarmthFilter(pcm: FloatArray, sampleRate: Int): FloatArray {
             if (pcm.isEmpty()) return pcm
-            val alphaLow = ((2.0 * Math.PI * 240.0) / sampleRate).coerceIn(0.01, 0.35).toFloat()
-            val alphaHigh = ((2.0 * Math.PI * 5200.0) / sampleRate).coerceIn(0.25, 0.92).toFloat()
+            val alphaLow = ((2.0 * Math.PI * 220.0) / sampleRate).coerceIn(0.01, 0.30).toFloat()
+            val alphaHigh = ((2.0 * Math.PI * 9000.0) / sampleRate).coerceIn(0.25, 0.94).toFloat()
             var lp = 0f
             var smoothed = 0f
             return FloatArray(pcm.size) { i ->
                 val x = pcm[i]
                 lp += alphaLow * (x - lp)
-                val warm = x + 0.28f * lp
+                val warm = x + 0.16f * lp
                 smoothed += alphaHigh * (warm - smoothed)
-                if (abs(smoothed) > 0.88f) tanh(smoothed.toDouble()).toFloat() * 0.95f else smoothed
+                if (abs(smoothed) > 0.90f) tanh(smoothed.toDouble()).toFloat() * 0.95f else smoothed
             }
         }
     }

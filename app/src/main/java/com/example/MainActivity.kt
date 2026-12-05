@@ -80,6 +80,7 @@ import com.example.ui.components.AspectRatioDialog
 import com.example.ui.components.BlurMaskDialog
 import com.example.ui.components.EditPartScriptDialog
 import com.example.ui.components.HistoryScreen
+import com.example.ui.components.PartVideoSpeedDialog
 import com.example.ui.components.PasteAllDialog
 import com.example.ui.components.RecapCompletedModal
 import com.example.ui.components.SegmentProgressDashboardCard
@@ -137,6 +138,7 @@ fun HmaRecapApp(
     var showPasteDialog by remember { mutableStateOf(false) }
     var pasteDialogInitial by remember { mutableStateOf("") }
     var editingPartId by remember { mutableStateOf<Int?>(null) }
+    var speedEditingPartId by remember { mutableStateOf<Int?>(null) }
 
     val videoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -504,10 +506,12 @@ fun HmaRecapApp(
                                             dubbedPreviewPlayer = studioViewModel.dubbedPreviewPlayer,
                                             onBackToStep3 = { studioViewModel.setStudioStep(3) },
                                             onGoToStep1 = { studioViewModel.setStudioStep(1) },
+                                            onToggleAutoVideoSpeedSync = { studioViewModel.toggleAutoVideoSpeedSync(it) },
                                             onDubAllParts = { studioViewModel.runStep4DubAllParts() },
                                             onCancelJob = { studioViewModel.cancelActiveJob() },
                                             onSelectDubbedPart = { studioViewModel.selectDubbedPartInStep4(it) },
                                             onScrubDubbedPreview = { studioViewModel.scrubDubbedPreview(it) },
+                                            onOpenPartSpeedModal = { speedEditingPartId = it.id },
                                             onSaveDubbedPart = { studioViewModel.saveDubbedPartToMovies(it) },
                                             onNextStep5 = { studioViewModel.setStudioStep(5) },
                                             onCombineFinalMp4 = { studioViewModel.startRenderMp4() }
@@ -650,6 +654,28 @@ fun HmaRecapApp(
                 studioViewModel.emitToast("Saved Part #${activeEditingPart.id} script")
             },
             onDismiss = { editingPartId = null }
+        )
+    }
+
+    val activeSpeedPart = speedEditingPartId?.let { id -> state.scenes.firstOrNull { it.id == id } }
+    if (activeSpeedPart != null) {
+        PartVideoSpeedDialog(
+            part = activeSpeedPart,
+            autoSyncEnabled = state.autoVideoSpeedSyncEnabled,
+            isBusy = state.isActiveJobRunning,
+            onSaveSpeedOnly = { manualSpeed ->
+                studioViewModel.setPartManualVideoSpeed(activeSpeedPart.id, manualSpeed)
+                val msg = if (manualSpeed != null) {
+                    "Part #${activeSpeedPart.id} speed set to ${"%.2f".format(manualSpeed)}x"
+                } else {
+                    "Part #${activeSpeedPart.id} set to Auto Sync"
+                }
+                studioViewModel.emitToast(msg)
+            },
+            onApplyAndRedub = { manualSpeed ->
+                studioViewModel.applySpeedAndRedubSinglePart(activeSpeedPart.id, manualSpeed)
+            },
+            onDismiss = { speedEditingPartId = null }
         )
     }
 

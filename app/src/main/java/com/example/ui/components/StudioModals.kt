@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
@@ -53,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -77,6 +79,8 @@ import com.example.model.AspectPreset
 import com.example.model.AudioMixSettings
 import com.example.model.BlurMaskConfig
 import com.example.model.BlurMaskStyle
+import com.example.model.MAX_VIDEO_SPEED
+import com.example.model.MIN_VIDEO_SPEED
 import com.example.model.RenderUiState
 import com.example.model.ScenePart
 import com.example.model.ScreenFitMode
@@ -90,6 +94,7 @@ import com.example.ui.theme.StudioCard
 import com.example.ui.theme.StudioCyan
 import com.example.ui.theme.StudioCyanLight
 import com.example.ui.theme.StudioEmerald
+import com.example.ui.theme.StudioGold
 import com.example.ui.theme.StudioPurple
 import com.example.ui.theme.StudioTextMuted
 import com.example.ui.theme.StudioTextSecondary
@@ -1344,6 +1349,292 @@ fun RecapCompletedModal(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Done • Return to Home", style = MaterialTheme.typography.labelMedium, color = Color(0xFFE9D5FF))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PartVideoSpeedDialog(
+    part: ScenePart,
+    autoSyncEnabled: Boolean,
+    isBusy: Boolean,
+    onSaveSpeedOnly: (Float?) -> Unit,
+    onApplyAndRedub: (Float?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var isManualMode by remember(part.id, part.manualVideoSpeed) {
+        mutableStateOf(part.manualVideoSpeed != null)
+    }
+    var manualSliderSpeed by remember(part.id, part.manualVideoSpeed, part.appliedVideoSpeed) {
+        val initial = part.manualVideoSpeed ?: part.appliedVideoSpeed
+        mutableFloatStateOf(initial.coerceIn(MIN_VIDEO_SPEED, MAX_VIDEO_SPEED))
+    }
+
+    val previewSpeed = if (isManualMode) {
+        manualSliderSpeed
+    } else if (autoSyncEnabled && part.narrationDurationMs >= 800L) {
+        ((part.durationSec * 1000f) / (part.narrationDurationMs + 180f)).coerceIn(MIN_VIDEO_SPEED, MAX_VIDEO_SPEED)
+    } else if (autoSyncEnabled) {
+        part.appliedVideoSpeed.coerceIn(MIN_VIDEO_SPEED, MAX_VIDEO_SPEED)
+    } else {
+        1.0f
+    }
+    val projectedClipSec = (part.durationSec.toFloat() / previewSpeed.coerceAtLeast(MIN_VIDEO_SPEED))
+
+    Dialog(onDismissRequest = onDismiss) {
+        StudioCard(
+            borderColor = if (isManualMode) StudioGold.copy(alpha = 0.45f) else StudioCyanLight.copy(alpha = 0.35f),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Speed,
+                            contentDescription = null,
+                            tint = if (isManualMode) StudioGold else StudioCyanLight,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "Part #${part.id} Video Speed Sync",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "${part.startFormatted} - ${part.endFormatted} (${part.durationSec}s source)",
+                                fontSize = 11.sp,
+                                color = StudioTextSecondary
+                            )
+                        }
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = stringResource(R.string.cd_close_modal),
+                            tint = StudioTextSecondary
+                        )
+                    }
+                }
+
+                // Mode Switcher: Auto (Match Voice) vs Manual (0.65x - 1.60x)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        onClick = { isManualMode = false },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (!isManualMode) StudioCyan.copy(alpha = 0.22f) else StudioBgDeep,
+                        border = BorderStroke(
+                            1.dp,
+                            if (!isManualMode) StudioCyanLight else StudioBorder
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("speed_mode_auto_chip")
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            Text(
+                                text = "Auto (Match Voice)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (!isManualMode) StudioCyanLight else StudioTextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = { isManualMode = true },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isManualMode) StudioGold.copy(alpha = 0.20f) else StudioBgDeep,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isManualMode) StudioGold else StudioBorder
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("speed_mode_manual_chip")
+                    ) {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            Text(
+                                text = "Manual Override",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (isManualMode) StudioGold else StudioTextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                if (isManualMode) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Target Video Speed", style = MaterialTheme.typography.bodySmall, color = Color.White)
+                            Text(
+                                text = "${"%.2f".format(manualSliderSpeed)}x",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = StudioGold
+                            )
+                        }
+                        Slider(
+                            value = manualSliderSpeed,
+                            onValueChange = { raw ->
+                                manualSliderSpeed = ((raw * 20f).roundToInt() / 20f).coerceIn(MIN_VIDEO_SPEED, MAX_VIDEO_SPEED)
+                            },
+                            valueRange = MIN_VIDEO_SPEED..MAX_VIDEO_SPEED,
+                            colors = SliderDefaults.colors(
+                                thumbColor = StudioGold,
+                                activeTrackColor = StudioGold,
+                                inactiveTrackColor = Color(0xFF1E293B)
+                            ),
+                            modifier = Modifier.testTag("part_speed_slider")
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(0.75f, 0.85f, 1.00f, 1.25f, 1.50f).forEach { preset ->
+                                val selected = kotlin.math.abs(manualSliderSpeed - preset) < 0.03f
+                                Surface(
+                                    onClick = { manualSliderSpeed = preset },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) StudioGold.copy(alpha = 0.22f) else StudioBgDeep,
+                                    border = BorderStroke(1.dp, if (selected) StudioGold else StudioBorder),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            text = "${"%.2f".format(preset)}x",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (selected) StudioGold else StudioTextSecondary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Surface(
+                        color = StudioBgDeep,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, StudioCyanLight.copy(alpha = 0.28f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (autoSyncEnabled) {
+                                "Automatically measures Part #${part.id}'s Burmese narration duration and fits video speed cleanly between 0.65x and 1.60x with pitch-safe BGM."
+                            } else {
+                                "Global Auto-Sync is OFF — part renders at 1.00x unless Manual Override is chosen."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StudioTextSecondary,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                Surface(
+                    color = StudioBgDeep,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, StudioBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Synced Video Duration", fontSize = 11.sp, color = StudioTextSecondary)
+                            Text(
+                                text = "${part.durationSec}s → ${"%.1f".format(projectedClipSec)}s (${"%.2f".format(previewSpeed)}x)",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isManualMode) StudioGold else StudioCyanLight
+                            )
+                        }
+                        if (part.narrationDurationMs > 0L) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Measured Burmese Speech", fontSize = 11.sp, color = StudioTextSecondary)
+                                Text(
+                                    text = "${"%.1f".format(part.narrationDurationMs / 1000f)}s",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = StudioEmerald
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val selectedOverride = if (isManualMode) manualSliderSpeed else null
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            onSaveSpeedOnly(selectedOverride)
+                            onDismiss()
+                        },
+                        enabled = !isBusy,
+                        border = BorderStroke(1.dp, StudioBorder),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(0.9f)
+                            .heightIn(min = 48.dp)
+                            .testTag("speed_save_only_button")
+                    ) {
+                        Text(
+                            text = "Save Only",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    GradientPrimaryButton(
+                        text = "Apply & Re-dub",
+                        onClick = {
+                            onApplyAndRedub(selectedOverride)
+                            onDismiss()
+                        },
+                        locked = isBusy,
+                        modifier = Modifier
+                            .weight(1.3f)
+                            .testTag("speed_apply_redub_button")
+                    )
                 }
             }
         }

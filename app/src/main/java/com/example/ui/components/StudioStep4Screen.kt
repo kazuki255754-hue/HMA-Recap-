@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -39,6 +40,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -68,6 +71,7 @@ import com.example.model.DubbingUiState
 import com.example.model.LocalizedLabels
 import com.example.model.RenderUiState
 import com.example.model.RenderedMp4Part
+import com.example.model.ScenePart
 import com.example.model.formatDurationMmSs
 import com.example.ui.theme.StudioBgDeep
 import com.example.ui.theme.StudioBorder
@@ -75,6 +79,7 @@ import com.example.ui.theme.StudioCard
 import com.example.ui.theme.StudioCyan
 import com.example.ui.theme.StudioCyanLight
 import com.example.ui.theme.StudioEmerald
+import com.example.ui.theme.StudioGold
 import com.example.ui.theme.StudioPurple
 import com.example.ui.theme.StudioRose
 import com.example.ui.theme.StudioTextMuted
@@ -89,10 +94,12 @@ fun StudioStep4Screen(
     dubbedPreviewPlayer: Player,
     onBackToStep3: () -> Unit,
     onGoToStep1: () -> Unit,
+    onToggleAutoVideoSpeedSync: (Boolean) -> Unit,
     onDubAllParts: () -> Unit,
     onCancelJob: () -> Unit,
     onSelectDubbedPart: (Int) -> Unit,
     onScrubDubbedPreview: (Float) -> Unit,
+    onOpenPartSpeedModal: (ScenePart) -> Unit,
     onSaveDubbedPart: (RenderedMp4Part) -> Unit,
     onNextStep5: () -> Unit,
     onCombineFinalMp4: () -> Unit
@@ -136,10 +143,77 @@ fun StudioStep4Screen(
             Spacer(modifier = Modifier.height(12.dp))
         }
 
+        // Global Auto-Sync Video Speed Toggle Card (0.65x - 1.60x)
+        Surface(
+            color = StudioBgDeep,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(
+                1.dp,
+                if (state.autoVideoSpeedSyncEnabled) StudioCyanLight.copy(alpha = 0.45f) else StudioBorder
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (state.autoVideoSpeedSyncEnabled) StudioCyan.copy(alpha = 0.22f)
+                            else Color(0xFF1E293B)
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Speed,
+                        contentDescription = null,
+                        tint = if (state.autoVideoSpeedSyncEnabled) StudioCyanLight else StudioTextMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = labels.step4SpeedSyncTitle,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = labels.step4SpeedSyncDesc,
+                        fontSize = 11.sp,
+                        color = StudioTextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Switch(
+                    checked = state.autoVideoSpeedSyncEnabled,
+                    onCheckedChange = onToggleAutoVideoSpeedSync,
+                    enabled = !state.isActiveJobRunning,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = StudioCyan,
+                        uncheckedThumbColor = StudioTextSecondary,
+                        uncheckedTrackColor = Color(0xFF1E293B)
+                    ),
+                    modifier = Modifier.testTag("step4_auto_speed_switch")
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
         // Primary CTA: Dub Burmese voice onto all 20s parts
         Surface(
-            onClick = { if (hasVideo && !isDubbing && !isRendering) onDubAllParts() },
-            enabled = hasVideo && !isDubbing && !isRendering,
+            onClick = { if (hasVideo && !state.isActiveJobRunning) onDubAllParts() },
+            enabled = hasVideo && !state.isActiveJobRunning,
             shape = RoundedCornerShape(14.dp),
             color = Color.Transparent,
             border = BorderStroke(1.dp, StudioCyanLight.copy(alpha = if (hasVideo) 0.55f else 0.25f)),
@@ -330,7 +404,7 @@ fun StudioStep4Screen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Dubbed Preview • Part #${activePart.partNumber} (${activePart.timeRangeLabel})",
+                            text = "Dubbed Preview • Part #${activePart.partNumber} (${activePart.timeRangeLabel}) • ${"%.2f".format(activePart.videoSpeed)}x",
                             style = MaterialTheme.typography.labelMedium,
                             color = StudioCyanLight,
                             modifier = Modifier.weight(1f),
@@ -338,7 +412,7 @@ fun StudioStep4Screen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = activePart.fileSizeMb,
+                            text = "${activePart.durationSec}s • ${activePart.fileSizeMb}",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = StudioEmerald
@@ -449,7 +523,8 @@ fun StudioStep4Screen(
                             val dubIndex = state.dubbedParts.indexOfFirst { it.partNumber == scenePart.id }
                             val isSelected = dubIndex >= 0 && dubIndex == state.activeDubbedPreviewIndex
                             val partProgress = state.perPartRenderPercent[scenePart.id]
-                            val isActiveSynthesis = isDubbing && mp4Part == null && partProgress != null
+                            val isSingleRedubbing = state.redubbingPartId == scenePart.id
+                            val isActiveSynthesis = isSingleRedubbing || (isDubbing && mp4Part == null && partProgress != null)
 
                             Surface(
                                 color = StudioBgDeep,
@@ -539,7 +614,60 @@ fun StudioStep4Screen(
                                         modifier = Modifier.heightIn(min = 30.dp)
                                     )
 
-                                    if (mp4Part != null && dubIndex >= 0) {
+                                    val manualSpeed = scenePart.manualVideoSpeed
+                                    val speedChipColor = when {
+                                        manualSpeed != null -> StudioGold
+                                        mp4Part != null || state.autoVideoSpeedSyncEnabled -> StudioCyanLight
+                                        else -> StudioTextSecondary
+                                    }
+                                    val speedChipLabel = when {
+                                        manualSpeed != null -> {
+                                            val estSec = kotlin.math.round(scenePart.durationSec / manualSpeed).toLong().coerceAtLeast(1L)
+                                            "Manual ${"%.2f".format(manualSpeed)}x • ${estSec}s"
+                                        }
+                                        mp4Part != null -> {
+                                            val modeTag = if (mp4Part.isAutoSpeedSynced) "Auto" else "Sync"
+                                            "$modeTag ${"%.2f".format(mp4Part.videoSpeed)}x • ${mp4Part.durationSec}s"
+                                        }
+                                        state.autoVideoSpeedSyncEnabled -> "Auto Sync Speed"
+                                        else -> "Speed 1.00x"
+                                    }
+
+                                    Surface(
+                                        onClick = { if (!state.isActiveJobRunning) onOpenPartSpeedModal(scenePart) },
+                                        enabled = !state.isActiveJobRunning,
+                                        color = speedChipColor.copy(alpha = 0.12f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, speedChipColor.copy(alpha = 0.40f)),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("part_speed_pill_${scenePart.id}")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Speed,
+                                                contentDescription = "Adjust Part Speed",
+                                                tint = speedChipColor,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(5.dp))
+                                            Text(
+                                                text = speedChipLabel,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = speedChipColor,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+
+                                    if (mp4Part != null && dubIndex >= 0 && !isSingleRedubbing) {
                                         OutlinedButton(
                                             onClick = { onSelectDubbedPart(dubIndex) },
                                             border = BorderStroke(
@@ -582,7 +710,7 @@ fun StudioStep4Screen(
                                         ) {
                                             Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(6.dp)) {
                                                 Text(
-                                                    text = if (isActiveSynthesis) "Synthesizing (${partProgress}%)..." else "Ready to Dub",
+                                                    text = if (isActiveSynthesis) "Syncing (${partProgress ?: 0}%)..." else "Ready to Dub",
                                                     fontSize = 11.sp,
                                                     color = if (isActiveSynthesis) StudioCyanLight else StudioTextMuted
                                                 )

@@ -13,6 +13,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -29,7 +30,10 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
+import androidx.media3.effect.SpeedChangeEffect
+import androidx.media3.transformer.AudioEncoderSettings
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
@@ -40,6 +44,8 @@ import androidx.media3.transformer.Transformer
 import com.example.model.AspectPreset
 import com.example.model.BlurMaskConfig
 import com.example.model.BlurMaskStyle
+import com.example.model.MAX_VIDEO_SPEED
+import com.example.model.MIN_VIDEO_SPEED
 import com.example.model.ScenePart
 import com.example.model.ScreenFitMode
 import com.example.model.TimeRangeMs
@@ -416,6 +422,7 @@ object VideoStudioEngine {
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
+            var phaseAcc = 0.0
             val startWall = System.currentTimeMillis()
             while (!outputDone && (System.currentTimeMillis() - startWall) < 30_000L) {
                 if (!inputDone) {
@@ -453,19 +460,30 @@ object VideoStudioEngine {
                             val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
                             val frameCount = shortBuf.remaining() / channels
                             val step = (sampleRate.toDouble() / targetSampleRate.toDouble()).coerceAtLeast(1.0)
-                            var pos = 0.0
-                            while (pos.toInt() < frameCount) {
-                                val f = pos.toInt()
-                                var sum = 0
-                                for (c in 0 until channels) {
-                                    sum += shortBuf.get(f * channels + c).toInt()
+                            var pos = phaseAcc
+                            while (pos < frameCount) {
+                                val startF = pos.toInt().coerceIn(0, frameCount - 1)
+                                val nextPos = pos + step
+                                val endF = nextPos.toInt().coerceIn(startF + 1, frameCount)
+                                var avgSum = 0L
+                                var avgCount = 0
+                                for (f in startF until endF) {
+                                    var chSum = 0
+                                    for (c in 0 until channels) {
+                                        chSum += shortBuf.get(f * channels + c).toInt()
+                                    }
+                                    avgSum += (chSum / channels)
+                                    avgCount++
                                 }
-                                val mono = (sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                val mono = (avgSum / avgCount.coerceAtLeast(1))
+                                    .toInt()
+                                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                                 bos.write(mono and 0xFF)
                                 bos.write((mono shr 8) and 0xFF)
                                 dataBytes += 2L
-                                pos += step
+                                pos = nextPos
                             }
+                            phaseAcc = (pos - frameCount).coerceAtLeast(0.0)
                         }
                         codec.releaseOutputBuffer(outIdx, false)
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -752,18 +770,28 @@ object VideoStudioEngine {
                                 val step = (sampleRate.toDouble() / targetSampleRate.toDouble()).coerceAtLeast(1.0)
 
                                 var pos = 0.0
-                                while (pos.toInt() < frameCount) {
-                                    val frame = pos.toInt()
-                                    val sampleMs = ptsMs + (frame * 1000L) / sampleRate
+                                while (pos < frameCount) {
+                                    val startF = pos.toInt().coerceIn(0, frameCount - 1)
+                                    val nextPos = pos + step
+                                    val endF = nextPos.toInt().coerceIn(startF + 1, frameCount)
+                                    val sampleMs = ptsMs + (startF * 1000L) / sampleRate
                                     val pIdx = findPartIndexFast(sampleMs)
                                     if (pIdx >= 0) {
                                         val stream = ensureStreamForPart(pIdx)
                                         if (stream != null) {
-                                            var sum = 0
-                                            for (ch in 0 until channels) {
-                                                sum += shortBuf.get(frame * channels + ch).toInt()
+                                            var avgSum = 0L
+                                            var avgCount = 0
+                                            for (f in startF until endF) {
+                                                var chSum = 0
+                                                for (ch in 0 until channels) {
+                                                    chSum += shortBuf.get(f * channels + ch).toInt()
+                                                }
+                                                avgSum += (chSum / channels)
+                                                avgCount++
                                             }
-                                            val monoSample = (sum / channels).coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                            val monoSample = (avgSum / avgCount.coerceAtLeast(1))
+                                                .toInt()
+                                                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                                             val lo = (monoSample and 0xFF)
                                             val hi = ((monoSample shr 8) and 0xFF)
                                             stream.write(lo)
@@ -771,7 +799,7 @@ object VideoStudioEngine {
                                             writtenDataBytes[pIdx] += 2L
                                         }
                                     }
-                                    pos += step
+                                    pos = nextPos
                                 }
 
                                 val pct = ((ptsMs.toFloat() / totalEndMs.toFloat()) * 100f).toInt().coerceIn(0, 99)
@@ -888,6 +916,7 @@ object VideoStudioEngine {
         narrationWavFile: File?,
         outputFile: File,
         targetDurationMs: Long? = null,
+        videoSpeedFactor: Float = 1.0f,
         onProgress: (Int) -> Unit
     ): Result<File> = withContext(Dispatchers.Main) {
         suspendCancellableCoroutine { cont ->
@@ -899,6 +928,10 @@ object VideoStudioEngine {
             var isFinished = false
 
             val videoEffects = mutableListOf<Effect>()
+            val safeSpeed = videoSpeedFactor.coerceIn(MIN_VIDEO_SPEED, MAX_VIDEO_SPEED)
+            if (kotlin.math.abs(safeSpeed - 1.0f) >= 0.015f) {
+                videoEffects.add(SpeedChangeEffect(safeSpeed))
+            }
             val targetAspect = aspectPreset.widthRatio / aspectPreset.heightRatio
             val layoutMode = if (fitMode == ScreenFitMode.FILL) {
                 Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
@@ -947,7 +980,16 @@ object VideoStudioEngine {
                 }
             }
 
+            val encoderFactory = DefaultEncoderFactory.Builder(context)
+                .setRequestedAudioEncoderSettings(
+                    AudioEncoderSettings.Builder()
+                        .setBitrate(192_000)
+                        .build()
+                )
+                .build()
+
             val transformer = Transformer.Builder(context)
+                .setEncoderFactory(encoderFactory)
                 .addListener(object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                         if (isFinished) return
@@ -1037,18 +1079,36 @@ object VideoStudioEngine {
         if (partFiles.isEmpty()) {
             return Result.failure(IllegalArgumentException("No MP4 parts to combine."))
         }
-        if (partFiles.size <= 16) {
+        if (partFiles.size == 1) {
+            withContext(Dispatchers.IO) {
+                if (outputFile.exists()) outputFile.delete()
+                outputFile.parentFile?.mkdirs()
+                partFiles.first().copyTo(outputFile, overwrite = true)
+            }
+            onProgress(100)
+            return Result.success(outputFile)
+        }
+
+        // Prefer bit-exact lossless MP4 muxing so audio never goes through 2-3x lossy AAC re-encoding on long videos.
+        val lossless = concatenateLosslessMuxerSuspend(partFiles, outputFile, onProgress)
+        if (lossless.isSuccess) {
+            return lossless
+        }
+        Log.w(TAG, "Lossless MP4 muxer fallback to Transformer: ${lossless.exceptionOrNull()?.message}")
+
+        val maxBatchSize = 48
+        if (partFiles.size <= maxBatchSize) {
             return concatenateSinglePassSuspend(context, partFiles, outputFile, onProgress)
         }
 
-        // Hierarchical batch concatenation prevents FD/codec exhaustion on long-form movies (e.g. 100-400 parts)
+        // Hierarchical batch concatenation fallback prevents FD/codec exhaustion on long-form movies
         val tempFiles = mutableListOf<File>()
         return try {
             var currentStageFiles = partFiles
             var stageIndex = 0
-            while (currentStageFiles.size > 16) {
+            while (currentStageFiles.size > maxBatchSize) {
                 stageIndex++
-                val batches = currentStageFiles.chunked(16)
+                val batches = currentStageFiles.chunked(maxBatchSize)
                 val nextStageFiles = mutableListOf<File>()
                 for ((batchIdx, batch) in batches.withIndex()) {
                     val batchFile = File(outputFile.parentFile ?: context.cacheDir, "concat_stage${stageIndex}_b${batchIdx}_${System.currentTimeMillis()}.mp4")
@@ -1075,6 +1135,225 @@ object VideoStudioEngine {
             tempFiles.forEach { tmp ->
                 try {
                     if (tmp.exists()) tmp.delete()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private suspend fun concatenateLosslessMuxerSuspend(
+        partFiles: List<File>,
+        outputFile: File,
+        onProgress: (Int) -> Unit
+    ): Result<File> = withContext(Dispatchers.IO) {
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        try {
+            if (outputFile.exists()) outputFile.delete()
+            outputFile.parentFile?.mkdirs()
+
+            fun bytesOfCsd(fmt: MediaFormat, key: String): ByteArray? {
+                val bb = fmt.getByteBuffer(key) ?: return null
+                val dup = bb.duplicate()
+                val arr = ByteArray(dup.remaining())
+                dup.get(arr)
+                return arr
+            }
+
+            fun formatsMatch(a: MediaFormat, b: MediaFormat, isVideo: Boolean): Boolean {
+                if (a.getString(MediaFormat.KEY_MIME) != b.getString(MediaFormat.KEY_MIME)) return false
+                if (isVideo) {
+                    if (a.getInteger(MediaFormat.KEY_WIDTH) != b.getInteger(MediaFormat.KEY_WIDTH)) return false
+                    if (a.getInteger(MediaFormat.KEY_HEIGHT) != b.getInteger(MediaFormat.KEY_HEIGHT)) return false
+                } else {
+                    if (a.getInteger(MediaFormat.KEY_SAMPLE_RATE) != b.getInteger(MediaFormat.KEY_SAMPLE_RATE)) return false
+                    if (a.getInteger(MediaFormat.KEY_CHANNEL_COUNT) != b.getInteger(MediaFormat.KEY_CHANNEL_COUNT)) return false
+                }
+                val csdA0 = bytesOfCsd(a, "csd-0")
+                val csdB0 = bytesOfCsd(b, "csd-0")
+                if ((csdA0 == null) != (csdB0 == null)) return false
+                if (csdA0 != null && !csdA0.contentEquals(csdB0)) return false
+                return true
+            }
+
+            // Inspect reference track formats from Part 1
+            var refVideoFormat: MediaFormat? = null
+            var refAudioFormat: MediaFormat? = null
+            val refExtractor = MediaExtractor()
+            try {
+                refExtractor.setDataSource(partFiles.first().absolutePath)
+                for (i in 0 until refExtractor.trackCount) {
+                    val fmt = refExtractor.getTrackFormat(i)
+                    val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                    if (mime.startsWith("video/") && refVideoFormat == null) {
+                        refVideoFormat = fmt
+                    } else if (mime.startsWith("audio/") && refAudioFormat == null) {
+                        refAudioFormat = fmt
+                    }
+                }
+            } finally {
+                try {
+                    refExtractor.release()
+                } catch (_: Exception) {
+                }
+            }
+
+            if (refVideoFormat == null || refAudioFormat == null) {
+                return@withContext Result.failure(IllegalStateException("Missing video or audio track in reference part"))
+            }
+
+            val refAudioSampleRate = if (refAudioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                refAudioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+            } else {
+                48000
+            }
+            val defaultAudioStepUs = (1024L * 1_000_000L) / refAudioSampleRate
+            val defaultVideoStepUs = 33_333L
+
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val muxVideoTrack = muxer.addTrack(refVideoFormat)
+            val muxAudioTrack = muxer.addTrack(refAudioFormat)
+            muxer.start()
+            muxerStarted = true
+
+            var nextVideoStartUs = 0L
+            var nextAudioStartUs = 0L
+            var buffer = ByteBuffer.allocateDirect(1024 * 1024)
+            val bufferInfo = MediaCodec.BufferInfo()
+            val totalParts = partFiles.size.coerceAtLeast(1)
+
+            for ((partIdx, file) in partFiles.withIndex()) {
+                val extractor = MediaExtractor()
+                try {
+                    extractor.setDataSource(file.absolutePath)
+                    var srcVideoTrack = -1
+                    var srcAudioTrack = -1
+                    var srcVideoFmt: MediaFormat? = null
+                    var srcAudioFmt: MediaFormat? = null
+                    for (i in 0 until extractor.trackCount) {
+                        val fmt = extractor.getTrackFormat(i)
+                        val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                        if (mime.startsWith("video/") && srcVideoTrack < 0) {
+                            srcVideoTrack = i
+                            srcVideoFmt = fmt
+                        } else if (mime.startsWith("audio/") && srcAudioTrack < 0) {
+                            srcAudioTrack = i
+                            srcAudioFmt = fmt
+                        }
+                    }
+
+                    if (srcVideoTrack < 0 || srcAudioTrack < 0 || srcVideoFmt == null || srcAudioFmt == null) {
+                        throw IllegalStateException("Part #${partIdx + 1} missing video/audio track")
+                    }
+                    if (!formatsMatch(refVideoFormat, srcVideoFmt, isVideo = true) ||
+                        !formatsMatch(refAudioFormat, srcAudioFmt, isVideo = false)
+                    ) {
+                        throw IllegalStateException("Part #${partIdx + 1} track parameters differ")
+                    }
+
+                    val reqMax = maxOf(
+                        if (srcVideoFmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) srcVideoFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0,
+                        if (srcAudioFmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) srcAudioFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0,
+                        512 * 1024
+                    )
+                    if (buffer.capacity() < reqMax) {
+                        buffer = ByteBuffer.allocateDirect(reqMax)
+                    }
+
+                    extractor.selectTrack(srcVideoTrack)
+                    extractor.selectTrack(srcAudioTrack)
+
+                    // Anchor both tracks of this part to a shared base timestamp so A/V never drifts across 100+ parts
+                    val partBasePtsUs = maxOf(nextVideoStartUs, nextAudioStartUs)
+                    var firstVideoRawUs = -1L
+                    var firstAudioRawUs = -1L
+                    var lastLocalVideoPtsUs = -1L
+                    var lastLocalAudioPtsUs = -1L
+                    var lastWrittenVideoPtsUs = partBasePtsUs - defaultVideoStepUs
+                    var lastWrittenAudioPtsUs = partBasePtsUs - defaultAudioStepUs
+                    var videoStepUs = defaultVideoStepUs
+                    var audioStepUs = defaultAudioStepUs
+
+                    while (true) {
+                        val trackIdx = extractor.sampleTrackIndex
+                        if (trackIdx < 0) break
+
+                        buffer.clear()
+                        val sampleSize = extractor.readSampleData(buffer, 0)
+                        if (sampleSize < 0) break
+
+                        val rawPtsUs = extractor.sampleTime.coerceAtLeast(0L)
+                        val sampleFlags = extractor.sampleFlags
+                        val outFlags = if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                            MediaCodec.BUFFER_FLAG_KEY_FRAME
+                        } else {
+                            0
+                        }
+
+                        if (trackIdx == srcVideoTrack) {
+                            if (firstVideoRawUs < 0L) firstVideoRawUs = rawPtsUs
+                            val relPts = (rawPtsUs - firstVideoRawUs).coerceAtLeast(0L)
+                            if (lastLocalVideoPtsUs >= 0L && relPts < lastLocalVideoPtsUs) {
+                                // B-frame PTS reordering detected; fall back safely to Media3 Transformer
+                                throw IllegalStateException("Out-of-order B-frames in Part #${partIdx + 1}")
+                            }
+                            if (lastLocalVideoPtsUs >= 0L && relPts > lastLocalVideoPtsUs) {
+                                videoStepUs = (relPts - lastLocalVideoPtsUs).coerceIn(10_000L, 100_000L)
+                            }
+                            lastLocalVideoPtsUs = relPts
+                            val outPtsUs = (partBasePtsUs + relPts).coerceAtLeast(lastWrittenVideoPtsUs + 1L)
+                            lastWrittenVideoPtsUs = outPtsUs
+                            bufferInfo.set(0, sampleSize, outPtsUs, outFlags)
+                            buffer.limit(sampleSize)
+                            muxer.writeSampleData(muxVideoTrack, buffer, bufferInfo)
+                        } else if (trackIdx == srcAudioTrack) {
+                            if (firstAudioRawUs < 0L) firstAudioRawUs = rawPtsUs
+                            val relPts = (rawPtsUs - firstAudioRawUs).coerceAtLeast(0L)
+                            if (lastLocalAudioPtsUs >= 0L && relPts > lastLocalAudioPtsUs) {
+                                audioStepUs = (relPts - lastLocalAudioPtsUs).coerceIn(10_000L, 60_000L)
+                            }
+                            lastLocalAudioPtsUs = relPts
+                            val outPtsUs = (partBasePtsUs + relPts).coerceAtLeast(lastWrittenAudioPtsUs + 1L)
+                            lastWrittenAudioPtsUs = outPtsUs
+                            bufferInfo.set(0, sampleSize, outPtsUs, outFlags)
+                            buffer.limit(sampleSize)
+                            muxer.writeSampleData(muxAudioTrack, buffer, bufferInfo)
+                        }
+                        extractor.advance()
+                    }
+
+                    nextVideoStartUs = lastWrittenVideoPtsUs + videoStepUs
+                    nextAudioStartUs = lastWrittenAudioPtsUs + audioStepUs
+                } finally {
+                    try {
+                        extractor.release()
+                    } catch (_: Exception) {
+                    }
+                }
+                onProgress((((partIdx + 1) * 100) / totalParts).coerceIn(1, 100))
+            }
+
+            muxer.stop()
+            muxerStarted = false
+            muxer.release()
+            muxer = null
+
+            if (outputFile.exists() && outputFile.length() > 1024L) {
+                Result.success(outputFile)
+            } else {
+                Result.failure(IllegalStateException("Muxed MP4 output empty"))
+            }
+        } catch (e: Exception) {
+            if (outputFile.exists()) outputFile.delete()
+            Result.failure(e)
+        } finally {
+            if (muxer != null) {
+                try {
+                    if (muxerStarted) muxer.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    muxer.release()
                 } catch (_: Exception) {
                 }
             }
@@ -1115,7 +1394,16 @@ object VideoStudioEngine {
             val sequence = EditedMediaItemSequence.Builder(items).build()
             val composition = Composition.Builder(listOf(sequence)).build()
 
+            val encoderFactory = DefaultEncoderFactory.Builder(context)
+                .setRequestedAudioEncoderSettings(
+                    AudioEncoderSettings.Builder()
+                        .setBitrate(192_000)
+                        .build()
+                )
+                .build()
+
             val transformer = Transformer.Builder(context)
+                .setEncoderFactory(encoderFactory)
                 .addListener(object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                         if (isFinished) return
@@ -1170,7 +1458,7 @@ object VideoStudioEngine {
         }
     }
 
-    private fun readMediaDurationMs(context: Context, uri: Uri): Long {
+    fun readMediaDurationMs(context: Context, uri: Uri): Long {
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(context, uri)

@@ -31,6 +31,8 @@ import com.example.model.AudioTranslateUiState
 import com.example.model.BlurMaskConfig
 import com.example.model.BlurMaskStyle
 import com.example.model.DubbingUiState
+import com.example.model.MAX_VIDEO_SPEED
+import com.example.model.MIN_VIDEO_SPEED
 import com.example.model.RenderUiState
 import com.example.model.RenderedMp4Part
 import com.example.model.ScenePart
@@ -102,6 +104,8 @@ data class StudioUiState(
     val step3ScriptConfirmed: Boolean = false,
     val retranscribingPartId: Int? = null,
     val audioTranslateState: AudioTranslateUiState = AudioTranslateUiState.Idle,
+    val autoVideoSpeedSyncEnabled: Boolean = true,
+    val redubbingPartId: Int? = null,
     val dubbingState: DubbingUiState = DubbingUiState.Idle,
     val dubbedParts: List<RenderedMp4Part> = emptyList(),
     val perPartRenderPercent: Map<Int, Int> = emptyMap(),
@@ -127,7 +131,8 @@ data class StudioUiState(
             audioTranslateState = audioTranslateState,
             retranscribingPartId = retranscribingPartId,
             dubbingState = dubbingState,
-            renderState = renderState
+            renderState = renderState,
+            redubbingPartId = redubbingPartId
         )
 }
 
@@ -448,6 +453,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     pasteTranslationSynced = false,
                     step3ScriptConfirmed = false,
                     retranscribingPartId = null,
+                    redubbingPartId = null,
                     audioTranslateState = AudioTranslateUiState.Idle,
                     dubbingState = DubbingUiState.Idle,
                     dubbedParts = emptyList(),
@@ -500,6 +506,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 copyPromptSynced = false,
                 pasteTranslationSynced = false,
                 step3ScriptConfirmed = false,
+                redubbingPartId = null,
                 audioTranslateState = AudioTranslateUiState.Idle,
                 dubbingState = DubbingUiState.Idle,
                 dubbedParts = emptyList(),
@@ -823,6 +830,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             state.copy(
                 aiState = if (state.aiState is AiUiState.Loading) AiUiState.Idle else state.aiState,
                 retranscribingPartId = null,
+                redubbingPartId = null,
                 audioTranslateState = if (state.audioTranslateState is AudioTranslateUiState.Processing) AudioTranslateUiState.Idle else state.audioTranslateState,
                 dubbingState = if (state.dubbingState is DubbingUiState.Dubbing) DubbingUiState.Idle else state.dubbingState,
                 renderState = if (state.renderState is RenderUiState.Rendering) RenderUiState.Idle else state.renderState
@@ -1600,6 +1608,219 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun toggleAutoVideoSpeedSync(enabled: Boolean) {
+        val state = _uiState.value
+        if (state.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(state.language))
+            return
+        }
+        _uiState.update { it.copy(autoVideoSpeedSyncEnabled = enabled) }
+    }
+
+    fun setPartManualVideoSpeed(partId: Int, manualSpeed: Float?) {
+        val state = _uiState.value
+        if (state.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(state.language))
+            return
+        }
+        val clamped = manualSpeed?.coerceIn(MIN_VIDEO_SPEED, MAX_VIDEO_SPEED)
+        _uiState.update { current ->
+            current.copy(
+                scenes = current.scenes.map { part ->
+                    if (part.id == partId) part.copy(manualVideoSpeed = clamped) else part
+                }
+            )
+        }
+    }
+
+    fun applySpeedAndRedubSinglePart(partId: Int, manualSpeed: Float?) {
+        val state = _uiState.value
+        if (state.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(state.language))
+            return
+        }
+        val sourceUri = state.selectedVideoUri
+        if (sourceUri == null) {
+            emitToast("Select a movie video in Step (1) first")
+            return
+        }
+        val targetIndex = state.scenes.indexOfFirst { it.id == partId }
+        if (targetIndex < 0) return
+
+        val clampedManual = manualSpeed?.coerceIn(MIN_VIDEO_SPEED, MAX_VIDEO_SPEED)
+        activeRenderJob?.cancel()
+        voiceoverManager.stop()
+        if (dubbedPreviewPlayer.isPlaying) {
+            dubbedPreviewPlayer.pause()
+        }
+
+        activeRenderJob = viewModelScope.launch {
+            var rawWavTarget: File? = null
+            var masteredWavTarget: File? = null
+            try {
+                _uiState.update { current ->
+                    current.copy(
+                        redubbingPartId = partId,
+                        perPartRenderPercent = current.perPartRenderPercent + (partId to 5),
+                        scenes = current.scenes.map { p ->
+                            if (p.id == partId) p.copy(manualVideoSpeed = clampedManual) else p
+                        }
+                    )
+                }
+
+                val workingPart = _uiState.value.scenes[targetIndex]
+                val workingWithBgm = if (state.audioMixSettings.originalBgmPercent > 0 &&
+                    (workingPart.extractedAudioPath.isNullOrBlank() || !File(workingPart.extractedAudioPath).exists())
+                ) {
+                    val bgmDir = File(appContext.cacheDir, "extracted_audio")
+                    val prepped = SegmentAudioPrepService.ensureAudioForPerPartDubbing(
+                        context = appContext,
+                        sourceUri = sourceUri,
+                        scenes = _uiState.value.scenes,
+                        outputDir = bgmDir
+                    )
+                    _uiState.update { it.copy(scenes = prepped) }
+                    prepped[targetIndex]
+                } else {
+                    workingPart
+                }
+
+                val script = workingWithBgm.burmeseText.ifBlank { workingWithBgm.originalText }.trim()
+                val segments = workingWithBgm.sourceSegments.ifEmpty {
+                    listOf(TimeRangeMs(workingWithBgm.startSec * 1000L, workingWithBgm.endSec * 1000L))
+                }
+                val partTotalMs = segments.sumOf { it.durationMs }.coerceAtLeast(1000L)
+                val timestamp = System.currentTimeMillis()
+                rawWavTarget = File(appContext.cacheDir, "exports/narration_p${partId}_$timestamp.wav").apply {
+                    parentFile?.mkdirs()
+                }
+                val synthRes = if (script.isNotEmpty()) {
+                    voiceoverManager.synthesizeToWavDetailed(
+                        text = script,
+                        persona = state.selectedVoice,
+                        rate = state.voiceRate,
+                        outputFile = rawWavTarget
+                    )
+                } else {
+                    null
+                }
+                val synthesizedWav = synthRes?.file
+                val speechMs = voiceoverManager.measureTrimmedSpeechDurationMs(synthesizedWav)
+
+                val preSplitFile = workingWithBgm.splitVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                val renderSourceUri = if (preSplitFile != null) Uri.fromFile(preSplitFile) else sourceUri
+                val renderSegments = if (preSplitFile != null) emptyList() else segments
+                val measuredSplitMs = if (preSplitFile != null) {
+                    VideoStudioEngine.readMediaDurationMs(appContext, renderSourceUri)
+                } else {
+                    0L
+                }
+                val basePartMs = if (measuredSplitMs >= 500L) measuredSplitMs else partTotalMs
+                val syncPlan = VoiceoverManager.computePartSyncPlan(
+                    sourceVideoDurationMs = basePartMs,
+                    narrationDurationMs = speechMs,
+                    autoSyncEnabled = _uiState.value.autoVideoSpeedSyncEnabled,
+                    manualSpeedOverride = clampedManual
+                )
+
+                val origAudioFile = workingWithBgm.extractedAudioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 44L }
+                masteredWavTarget = File(appContext.cacheDir, "exports/master_p${partId}_$timestamp.wav")
+                val syncedAudioWav = voiceoverManager.masterPartAudioWav(
+                    narrationWavFile = synthesizedWav,
+                    originalAudioWavFile = origAudioFile,
+                    targetDurationMs = syncPlan.outputDurationMs,
+                    mixSettings = state.audioMixSettings,
+                    outputFile = masteredWavTarget
+                )
+
+                val baseName = state.videoName.substringBeforeLast('.').ifBlank { "HMA_Movie_Recap" }
+                val outFileName = "${baseName}_Part${partId}_Dubbed_${timestamp}.mp4"
+                val outputFile = File(appContext.cacheDir, "exports/$outFileName")
+
+                val renderResult = VideoStudioEngine.renderMp4PartSuspend(
+                    context = appContext,
+                    sourceUri = renderSourceUri,
+                    segments = renderSegments,
+                    aspectPreset = state.aspectPreset,
+                    fitMode = state.screenFitMode,
+                    blurConfig = state.blurConfig,
+                    narrationWavFile = syncedAudioWav,
+                    outputFile = outputFile,
+                    targetDurationMs = syncPlan.outputDurationMs,
+                    videoSpeedFactor = syncPlan.speedFactor,
+                    onProgress = { pct ->
+                        _uiState.update { current ->
+                            current.copy(perPartRenderPercent = current.perPartRenderPercent + (partId to pct))
+                        }
+                    }
+                )
+
+                val file = renderResult.getOrElse { err ->
+                    val msg = err.localizedMessage ?: "Failed re-dubbing Part $partId"
+                    _uiState.update { it.copy(redubbingPartId = null) }
+                    emitToast(msg)
+                    return@launch
+                }
+
+                val mb = String.format(Locale.US, "%.2f MB", file.length() / (1024.0 * 1024.0))
+                val shareUri = VideoStudioEngine.getShareableFileUri(appContext, file)
+                val activeDurationSec = kotlin.math.round(syncPlan.outputDurationMs / 1000.0).toLong().coerceAtLeast(1L)
+                val newPart = RenderedMp4Part(
+                    partNumber = partId,
+                    durationSec = activeDurationSec,
+                    timeRangeLabel = "${workingWithBgm.startFormatted}-${workingWithBgm.endFormatted}",
+                    narrationText = script.ifBlank { "Part #$partId" },
+                    outputUri = shareUri,
+                    filePath = file.absolutePath,
+                    fileName = outFileName,
+                    fileSizeMb = mb,
+                    videoSpeed = syncPlan.speedFactor,
+                    isAutoSpeedSynced = syncPlan.isAutoSynced
+                )
+
+                val updatedDubbed = (_uiState.value.dubbedParts.filterNot { it.partNumber == partId } + newPart)
+                    .sortedBy { it.partNumber }
+                val newIdx = updatedDubbed.indexOfFirst { it.partNumber == partId }.coerceAtLeast(0)
+
+                dubbedPreviewPlayer.setMediaItem(MediaItem.fromUri(newPart.outputUri))
+                dubbedPreviewPlayer.prepare()
+                dubbedPreviewPlayer.play()
+
+                _uiState.update { current ->
+                    current.copy(
+                        redubbingPartId = null,
+                        scenes = current.scenes.map { p ->
+                            if (p.id == partId) {
+                                p.copy(
+                                    manualVideoSpeed = clampedManual,
+                                    appliedVideoSpeed = syncPlan.speedFactor,
+                                    narrationDurationMs = speechMs
+                                )
+                            } else {
+                                p
+                            }
+                        },
+                        dubbedParts = updatedDubbed,
+                        activeDubbedPreviewIndex = newIdx,
+                        perPartRenderPercent = current.perPartRenderPercent + (partId to 100),
+                        dubbingState = DubbingUiState.Completed(updatedDubbed.size),
+                        renderState = RenderUiState.Idle,
+                        showRenderCompletedModal = false
+                    )
+                }
+                emitToast("Part #$partId synced at ${"%.2f".format(syncPlan.speedFactor)}x (${activeDurationSec}s)")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(redubbingPartId = null) }
+                emitToast(e.localizedMessage ?: "Failed updating speed for Part #$partId")
+            } finally {
+                rawWavTarget?.delete()
+                masteredWavTarget?.delete()
+            }
+        }
+    }
+
     // STEP 4: Dub Burmese voiceover onto all 20s parts for preview & saving
     fun runStep4DubAllParts() {
         val state = _uiState.value
@@ -2030,6 +2251,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
             val rawWavTarget = File(appContext.cacheDir, "exports/narration_p${partNum}_$timestamp.wav")
             rawWavTarget.parentFile?.mkdirs()
+            if (index > 0 && script.isNotEmpty()) {
+                delay(180L)
+            }
             val synthRes = if (script.isNotEmpty()) {
                 voiceoverManager.synthesizeToWavDetailed(
                     text = script,
@@ -2046,22 +2270,51 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 emitToast("Gemini AI voice unavailable (${synthRes.failureReason ?: "Offline"}); using $modeNote")
             }
             val synthesizedWav = synthRes?.file
+            val speechMs = voiceoverManager.measureTrimmedSpeechDurationMs(synthesizedWav)
+
+            val preSplitFile = part.splitVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+            val renderSourceUri = if (preSplitFile != null) Uri.fromFile(preSplitFile) else sourceUri
+            val renderSegments = if (preSplitFile != null) emptyList() else segments
+            val measuredSplitMs = if (preSplitFile != null) {
+                VideoStudioEngine.readMediaDurationMs(appContext, renderSourceUri)
+            } else {
+                0L
+            }
+            val basePartMs = if (measuredSplitMs >= 500L) measuredSplitMs else partTotalMs
+            val syncPlan = VoiceoverManager.computePartSyncPlan(
+                sourceVideoDurationMs = basePartMs,
+                narrationDurationMs = speechMs,
+                autoSyncEnabled = _uiState.value.autoVideoSpeedSyncEnabled,
+                manualSpeedOverride = part.manualVideoSpeed
+            )
+
+            _uiState.update { current ->
+                current.copy(
+                    scenes = current.scenes.map { sc ->
+                        if (sc.id == part.id) {
+                            sc.copy(
+                                appliedVideoSpeed = syncPlan.speedFactor,
+                                narrationDurationMs = speechMs
+                            )
+                        } else {
+                            sc
+                        }
+                    }
+                )
+            }
 
             val origAudioFile = part.extractedAudioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 44L }
             val masteredWavTarget = File(appContext.cacheDir, "exports/master_p${partNum}_$timestamp.wav")
             val syncedAudioWav = voiceoverManager.masterPartAudioWav(
                 narrationWavFile = synthesizedWav,
                 originalAudioWavFile = origAudioFile,
-                targetDurationMs = partTotalMs,
+                targetDurationMs = syncPlan.outputDurationMs,
                 mixSettings = state.audioMixSettings,
                 outputFile = masteredWavTarget
             )
 
             val outFileName = "${baseName}_Part${partNum}_Dubbed_${timestamp}.mp4"
             val outputFile = File(appContext.cacheDir, "exports/$outFileName")
-            val preSplitFile = part.splitVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
-            val renderSourceUri = if (preSplitFile != null) Uri.fromFile(preSplitFile) else sourceUri
-            val renderSegments = if (preSplitFile != null) emptyList() else segments
 
             val renderResult = VideoStudioEngine.renderMp4PartSuspend(
                 context = appContext,
@@ -2072,7 +2325,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 blurConfig = state.blurConfig,
                 narrationWavFile = syncedAudioWav,
                 outputFile = outputFile,
-                targetDurationMs = partTotalMs,
+                targetDurationMs = syncPlan.outputDurationMs,
+                videoSpeedFactor = syncPlan.speedFactor,
                 onProgress = { partPct ->
                     if (partPct >= lastDubProgressPct + 20) {
                         lastDubProgressPct = partPct
@@ -2109,7 +2363,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                     perPartRenderPercent = current.perPartRenderPercent + (partNum to partPct),
                                     dubbingState = DubbingUiState.Dubbing(
                                         progressPercent = overall,
-                                        statusText = "Synthesizing Audio ($partNum/$totalParts)... Please Wait"
+                                        statusText = "Syncing Video (${"%.2f".format(syncPlan.speedFactor)}x) Part $partNum/$totalParts..."
                                     )
                                 )
                             } else {
@@ -2149,10 +2403,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 partNumber = partNum,
                 status = SegmentProcessingStatus.COMPLETED,
                 progressPercent = 100,
-                stageMessage = "Dubbed MP4 ready ($mb)"
+                stageMessage = "Dubbed MP4 ready (${"%.2f".format(syncPlan.speedFactor)}x • $mb)"
             )
             val shareUri = VideoStudioEngine.getShareableFileUri(appContext, file)
-            val activeDurationSec = (partTotalMs / 1000L).coerceAtLeast(1L)
+            val activeDurationSec = kotlin.math.round(syncPlan.outputDurationMs / 1000.0).toLong().coerceAtLeast(1L)
 
             val renderedPart = RenderedMp4Part(
                 partNumber = partNum,
@@ -2162,7 +2416,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 outputUri = shareUri,
                 filePath = file.absolutePath,
                 fileName = outFileName,
-                fileSizeMb = mb
+                fileSizeMb = mb,
+                videoSpeed = syncPlan.speedFactor,
+                isAutoSpeedSynced = syncPlan.isAutoSynced
             )
             dubbedList.add(renderedPart)
             _uiState.update { current ->
@@ -2451,11 +2707,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             audioTranslateState: AudioTranslateUiState = AudioTranslateUiState.Idle,
             retranscribingPartId: Int? = null,
             dubbingState: DubbingUiState = DubbingUiState.Idle,
-            renderState: RenderUiState = RenderUiState.Idle
+            renderState: RenderUiState = RenderUiState.Idle,
+            redubbingPartId: Int? = null
         ): Boolean =
             aiState is AiUiState.Loading ||
                 audioTranslateState is AudioTranslateUiState.Processing ||
                 retranscribingPartId != null ||
+                redubbingPartId != null ||
                 dubbingState is DubbingUiState.Dubbing ||
                 renderState is RenderUiState.Rendering
 
