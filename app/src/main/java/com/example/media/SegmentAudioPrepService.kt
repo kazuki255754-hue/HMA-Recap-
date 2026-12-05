@@ -69,13 +69,10 @@ object SegmentAudioPrepService {
         outputDir.mkdirs()
 
         val splitFilesByIndex = mutableMapOf<Int, File>()
-        val missingSplitIndices = mutableListOf<Int>()
         scenes.forEachIndexed { idx, part ->
             val splitFile = part.splitVideoPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
             if (splitFile != null) {
                 splitFilesByIndex[idx] = splitFile
-            } else {
-                missingSplitIndices.add(idx)
             }
         }
 
@@ -96,9 +93,14 @@ object SegmentAudioPrepService {
             }
         }
 
-        if (missingSplitIndices.isNotEmpty()) {
+        val stillMissingIndices = scenes.indices.filter { idx ->
+            val f = rawExtractedFiles[idx]
+            f == null || !f.exists() || f.length() <= 44L
+        }
+        if (stillMissingIndices.isNotEmpty()) {
             val fallbackDir = File(outputDir, "source_fallback").apply { mkdirs() }
-            val fallbackPartSegments = scenes.map { part ->
+            val fallbackPartSegments = stillMissingIndices.map { idx ->
+                val part = scenes[idx]
                 part.sourceSegments.ifEmpty {
                     listOf(TimeRangeMs(part.startSec * 1000L, part.endSec * 1000L))
                 }
@@ -117,10 +119,10 @@ object SegmentAudioPrepService {
                     onProgress(scaled, "Extracting fallback audio segments ($pct%)...")
                 }
             )
-            missingSplitIndices.forEach { idx ->
-                val f = fallbackResult[idx]
-                if (f != null && f.exists()) {
-                    rawExtractedFiles[idx] = f
+            stillMissingIndices.forEachIndexed { localIdx, sceneIdx ->
+                val f = fallbackResult[localIdx]
+                if (f != null && f.exists() && f.length() > 44L) {
+                    rawExtractedFiles[sceneIdx] = f
                 }
             }
         }

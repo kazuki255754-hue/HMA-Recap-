@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.MovieCreation
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -96,6 +97,8 @@ fun StudioStep4Screen(
     onGoToStep1: () -> Unit,
     onToggleAutoVideoSpeedSync: (Boolean) -> Unit,
     onDubAllParts: () -> Unit,
+    onResumeMissingDubParts: () -> Unit,
+    onRedubSinglePart: (ScenePart) -> Unit,
     onCancelJob: () -> Unit,
     onSelectDubbedPart: (Int) -> Unit,
     onScrubDubbedPreview: (Float) -> Unit,
@@ -328,6 +331,7 @@ fun StudioStep4Screen(
 
             is DubbingUiState.Completed -> {
                 Spacer(modifier = Modifier.height(10.dp))
+                val geminiAiCount = state.dubbedParts.count { it.usedGeminiTts }
                 Surface(
                     color = StudioBgDeep,
                     shape = RoundedCornerShape(12.dp),
@@ -344,10 +348,14 @@ fun StudioStep4Screen(
                         Text(
                             text = "Burmese Dubbing Complete (${dubStatus.partsCount} × 20s Parts)",
                             style = MaterialTheme.typography.labelMedium,
-                            color = StudioEmerald
+                            color = StudioEmerald,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = state.selectedVoice.shortBadge,
+                            text = "${state.selectedVoice.shortBadge} • $geminiAiCount/${dubStatus.partsCount} AI",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = StudioCyanLight
@@ -374,6 +382,41 @@ fun StudioStep4Screen(
             }
 
             DubbingUiState.Idle -> Unit
+        }
+
+        val dubbedPartNums = state.dubbedParts.map { it.partNumber }.toSet()
+        val unfinishedDubCount = state.scenes.count { it.id !in dubbedPartNums }
+        if (hasVideo &&
+            !state.isActiveJobRunning &&
+            state.scenes.isNotEmpty() &&
+            state.dubbedParts.isNotEmpty() &&
+            unfinishedDubCount > 0
+        ) {
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = onResumeMissingDubParts,
+                border = BorderStroke(1.dp, StudioGold.copy(alpha = 0.65f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = StudioGold.copy(alpha = 0.12f),
+                    contentColor = StudioGold
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("step4_resume_missing_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Refresh,
+                    contentDescription = "Resume Unfinished Parts",
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Resume Unfinished Parts ($unfinishedDubCount remaining)",
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
         }
 
         // Dubbed MP4 Preview Player (shown once at least 1 part finishes dubbing)
@@ -668,33 +711,87 @@ fun StudioStep4Screen(
                                     }
 
                                     if (mp4Part != null && dubIndex >= 0 && !isSingleRedubbing) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = { onSelectDubbedPart(dubIndex) },
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (isSelected) StudioCyanLight else StudioCyan.copy(alpha = 0.45f)
+                                                ),
+                                                colors = ButtonDefaults.outlinedButtonColors(
+                                                    containerColor = if (isSelected) StudioCyan.copy(alpha = 0.2f) else Color.Transparent
+                                                ),
+                                                shape = RoundedCornerShape(10.dp),
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("play_dubbed_part_${mp4Part.partNumber}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (isSelected && isDubbedPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                                    contentDescription = null,
+                                                    tint = StudioCyanLight,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text(
+                                                    text = if (isSelected && isDubbedPlaying) "Playing" else "Play (${mp4Part.durationSec}s)",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = StudioCyanLight,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            Surface(
+                                                onClick = { if (!state.isActiveJobRunning) onRedubSinglePart(scenePart) },
+                                                enabled = !state.isActiveJobRunning,
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = Color(0xFF1E293B),
+                                                border = BorderStroke(1.dp, StudioCyan.copy(alpha = 0.35f)),
+                                                modifier = Modifier
+                                                    .size(48.dp)
+                                                    .testTag("redub_part_${scenePart.id}")
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Refresh,
+                                                        contentDescription = "Re-dub Part #${scenePart.id}",
+                                                        tint = StudioCyanLight,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } else if (!isActiveSynthesis && (state.dubbedParts.isNotEmpty() || state.dubbingState is DubbingUiState.Error)) {
                                         OutlinedButton(
-                                            onClick = { onSelectDubbedPart(dubIndex) },
-                                            border = BorderStroke(
-                                                1.dp,
-                                                if (isSelected) StudioCyanLight else StudioCyan.copy(alpha = 0.45f)
-                                            ),
+                                            onClick = { if (!state.isActiveJobRunning) onRedubSinglePart(scenePart) },
+                                            enabled = !state.isActiveJobRunning,
+                                            border = BorderStroke(1.dp, StudioGold.copy(alpha = 0.55f)),
                                             colors = ButtonDefaults.outlinedButtonColors(
-                                                containerColor = if (isSelected) StudioCyan.copy(alpha = 0.2f) else Color.Transparent
+                                                containerColor = StudioGold.copy(alpha = 0.10f),
+                                                contentColor = StudioGold
                                             ),
                                             shape = RoundedCornerShape(10.dp),
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .heightIn(min = 48.dp)
-                                                .testTag("play_dubbed_part_${mp4Part.partNumber}")
+                                                .testTag("retry_dub_part_${scenePart.id}")
                                         ) {
                                             Icon(
-                                                imageVector = if (isSelected && isDubbedPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                                contentDescription = null,
-                                                tint = StudioCyanLight,
+                                                imageVector = Icons.Filled.Refresh,
+                                                contentDescription = "Dub Part #${scenePart.id}",
                                                 modifier = Modifier.size(15.dp)
                                             )
                                             Spacer(modifier = Modifier.width(4.dp))
                                             Text(
-                                                text = if (isSelected && isDubbedPlaying) "Playing..." else "Play (${mp4Part.durationSec}s)",
+                                                text = "Dub Part #${scenePart.id}",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = StudioCyanLight,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )

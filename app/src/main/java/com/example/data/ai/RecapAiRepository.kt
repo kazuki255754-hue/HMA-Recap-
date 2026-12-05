@@ -35,7 +35,9 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.InterruptedIOException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
@@ -46,6 +48,18 @@ data class GeneratedSceneScript(
     val partNumber: Int,
     val originalSummary: String,
     val burmeseNarration: String
+)
+
+data class AudioTranscriptionOutcome(
+    val scripts: List<GeneratedSceneScript>,
+    val failedPartIds: List<Int>,
+    val errorMessage: String? = null
+)
+
+data class BurmeseTranslationOutcome(
+    val scripts: List<GeneratedSceneScript>,
+    val failedPartIds: List<Int>,
+    val errorMessage: String? = null
 )
 
 class RecapAiRepository(context: Context) {
@@ -117,11 +131,49 @@ class RecapAiRepository(context: Context) {
         parallelWorkers: Int = 3,
         onBatchCompleted: (batchScripts: List<GeneratedSceneScript>, progressPct: Int) -> Unit = { _, _ -> }
     ): Result<List<GeneratedSceneScript>> {
+        val outcome = transcribeOriginalAudioPartsResilient(
+            videoTitle = videoTitle,
+            scenes = scenes,
+            audioFilesByPartIndex = audioFilesByPartIndex,
+            preparedAudioByPartIndex = preparedAudioByPartIndex,
+            sourceLanguage = sourceLanguage,
+            parallelWorkers = parallelWorkers,
+            onBatchCompleted = onBatchCompleted
+        )
+        return if (outcome.scripts.isEmpty() && outcome.failedPartIds.isNotEmpty()) {
+            Result.failure(
+                IllegalStateException(
+                    outcome.errorMessage ?: "Original audio transcription failed or timed out."
+                )
+            )
+        } else {
+            Result.success(outcome.scripts)
+        }
+    }
+
+    suspend fun transcribeOriginalAudioPartsResilient(
+        videoTitle: String,
+        scenes: List<ScenePart>,
+        audioFilesByPartIndex: Map<Int, File>,
+        preparedAudioByPartIndex: Map<Int, PreparedSegmentAudio> = emptyMap(),
+        sourceLanguage: SourceAudioLanguage = SourceAudioLanguage.AUTO,
+        parallelWorkers: Int = 3,
+        onBatchCompleted: (batchScripts: List<GeneratedSceneScript>, progressPct: Int) -> Unit = { _, _ -> }
+    ): AudioTranscriptionOutcome {
         return try {
+            if (scenes.isEmpty()) {
+                return AudioTranscriptionOutcome(scripts = emptyList(), failedPartIds = emptyList())
+            }
             val activeKey = customApiKey.trim()
             if (activeKey.isEmpty()) {
-                ensureFirebaseInitialized(appContext)
-                    ?: return Result.failure(IllegalStateException("Firebase unavailable. Enter your Gemini API Key in the About tab."))
+                val fb = ensureFirebaseInitialized(appContext)
+                if (fb == null) {
+                    return AudioTranscriptionOutcome(
+                        scripts = emptyList(),
+                        failedPartIds = scenes.map { it.id },
+                        errorMessage = "Firebase unavailable. Enter your Gemini API Key in the About tab."
+                    )
+                }
             }
             val effectivePrepared = preparedAudioByPartIndex.ifEmpty {
                 audioFilesByPartIndex.mapNotNull { (idx, file) ->
@@ -141,142 +193,331 @@ class RecapAiRepository(context: Context) {
             val batches = SegmentAudioPrepService.buildGeminiTranslationBatches(
                 scenes = scenes,
                 preparedByPartIndex = effectivePrepared,
-                maxItemsPerBatch = 5
+                maxItemsPerBatch = AUDIO_BATCH_MAX_ITEMS,
+                maxBatchAudioBytes = AUDIO_BATCH_MAX_BYTES
             )
-            if (batches.isEmpty()) return Result.success(emptyList())
+            if (batches.isEmpty()) {
+                return AudioTranscriptionOutcome(scripts = emptyList(), failedPartIds = emptyList())
+            }
 
-            val workerCount = parallelWorkers.coerceIn(1, 5)
+            // Cap concurrent multimodal audio uploads slightly to reduce API 429 & mobile uplink timeouts
+            val workerCount = parallelWorkers.coerceIn(1, 3)
             val semaphore = Semaphore(workerCount)
             val completedCount = AtomicInteger(0)
             val totalBatches = batches.size.coerceAtLeast(1)
+
+            data class BatchRunResult(
+                val scripts: List<GeneratedSceneScript>,
+                val failedPartIds: List<Int>,
+                val fatalError: Exception? = null,
+                val batchErrorMessage: String? = null
+            )
 
             val batchResults = coroutineScope {
                 batches.mapIndexed { batchIdx, batch ->
                     async {
                         semaphore.withPermit {
-                            val headerPrompt = buildString {
-                                appendLine("You are an expert movie dialogue speech-to-text transcriber.")
-                                appendLine("Movie Title: $videoTitle | Batch ${batchIdx + 1}/$totalBatches")
-                                appendLine("Source Spoken Language Focus: ${sourceLanguage.promptHint}")
-                                appendLine("Task: Listen closely to each attached 20-second audio clip and transcribe ONLY the exact original spoken dialogue/speech in its original language (${sourceLanguage.promptHint}) into 'originalText'.")
-                                appendLine("Do NOT translate into Burmese or another language. Keep exact original words.")
-                                appendLine("If a clip has only music, SFX, or silence with no speech, return a brief bracketed note like '[Music / SFX]' or '[Silent scene]'.")
-                            }
-
-                            val rawJson = if (activeKey.isNotEmpty()) {
-                                withTimeout(90_000L) {
-                                    val partsJson = JSONArray().apply {
-                                        put(JSONObject().put("text", headerPrompt))
-                                        for ((partIndex, part) in batch) {
-                                            val prepared = effectivePrepared[partIndex]
-                                            val fallbackFile = audioFilesByPartIndex[partIndex]
-                                            val validAudioFile = (prepared?.wavFile ?: fallbackFile)
-                                                ?.takeIf { it.exists() && it.length() > 44L }
-
-                                            put(
-                                                JSONObject().put(
-                                                    "text",
-                                                    buildString {
-                                                        append("[Part ${part.id} | ${part.startFormatted}-${part.endFormatted}]")
-                                                        if (validAudioFile == null) {
-                                                            append(" (No audio file extracted)")
-                                                        } else if (prepared != null && !prepared.hasSpeechSignal) {
-                                                            append(" (Low speech energy / SFX-ambient clip)")
-                                                        }
-                                                    }
-                                                )
-                                            )
-                                            if (validAudioFile != null) {
-                                                val mime = prepared?.geminiMimeType ?: "audio/wav"
-                                                val bytes = validAudioFile.readBytes()
-                                                if (bytes.size <= 12 * 1024 * 1024) {
-                                                    put(bytesToInlinePart(bytes, mime))
-                                                }
-                                            }
-                                        }
-                                    }
-                                    callGeminiRestJson(
-                                        apiKey = activeKey,
-                                        partsArray = partsJson,
-                                        schemaJson = buildAudioTranscriptionRestSchema()
+                            try {
+                                val (parsed, failedIds, errMsg) = transcribeBatchWithAutoRetry(
+                                    videoTitle = videoTitle,
+                                    batchIdx = batchIdx,
+                                    totalBatches = totalBatches,
+                                    batch = batch,
+                                    effectivePrepared = effectivePrepared,
+                                    audioFilesByPartIndex = audioFilesByPartIndex,
+                                    sourceLanguage = sourceLanguage,
+                                    activeKey = activeKey
+                                )
+                                val done = completedCount.incrementAndGet()
+                                val pct = ((done.toFloat() / totalBatches) * 100f).toInt().coerceIn(5, 100)
+                                if (parsed.isNotEmpty()) {
+                                    onBatchCompleted(parsed, pct)
+                                }
+                                BatchRunResult(
+                                    scripts = parsed,
+                                    failedPartIds = failedIds,
+                                    batchErrorMessage = errMsg
+                                )
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                val msg = e.localizedMessage ?: e.message ?: "Transcription error"
+                                if (isNonTransientClientOrAuthError(-1, msg)) {
+                                    BatchRunResult(
+                                        scripts = emptyList(),
+                                        failedPartIds = batch.map { it.second.id },
+                                        fatalError = e,
+                                        batchErrorMessage = msg
                                     )
-                                }
-                            } else {
-                                executeFirebaseWithFallback(audioTranscriptionModel, audioTranscriptionFallbackModel) { model ->
-                                    val accumulated = StringBuilder()
-                                    model.generateContentStream(
-                                        content {
-                                            text(headerPrompt)
-                                            for ((partIndex, part) in batch) {
-                                                val prepared = effectivePrepared[partIndex]
-                                                val fallbackFile = audioFilesByPartIndex[partIndex]
-                                                val validAudioFile = (prepared?.wavFile ?: fallbackFile)
-                                                    ?.takeIf { it.exists() && it.length() > 44L }
-
-                                                text(
-                                                    buildString {
-                                                        append("[Part ${part.id} | ${part.startFormatted}-${part.endFormatted}]")
-                                                        if (validAudioFile == null) {
-                                                            append(" (No audio file extracted)")
-                                                        } else if (prepared != null && !prepared.hasSpeechSignal) {
-                                                            append(" (Low speech energy / SFX-ambient clip)")
-                                                        }
-                                                    }
-                                                )
-                                                if (validAudioFile != null) {
-                                                    val mime = prepared?.geminiMimeType ?: "audio/wav"
-                                                    val bytes = validAudioFile.readBytes()
-                                                    if (bytes.size <= 12 * 1024 * 1024) {
-                                                        inlineData(bytes, mime)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    ).collect { chunk ->
-                                        val delta = chunk.text
-                                        if (!delta.isNullOrEmpty()) {
-                                            accumulated.append(delta)
-                                        }
-                                    }
-                                    accumulated.toString().trim().ifEmpty {
-                                        throw IllegalStateException("Gemini returned an empty transcription response on batch ${batchIdx + 1}.")
-                                    }
-                                }
-                            }
-                            val json = JSONObject(rawJson)
-                            val partsArray = json.getJSONArray("parts")
-                            val batchParsed = buildList {
-                                for (i in 0 until partsArray.length()) {
-                                    val item = partsArray.getJSONObject(i)
-                                    val fallbackPartNum = batch.getOrNull(i)?.second?.id ?: (i + 1)
-                                    add(
-                                        GeneratedSceneScript(
-                                            partNumber = item.optInt("partNumber", fallbackPartNum),
-                                            originalSummary = item.optString("originalText", ""),
-                                            burmeseNarration = ""
-                                        )
+                                } else {
+                                    val done = completedCount.incrementAndGet()
+                                    val pct = ((done.toFloat() / totalBatches) * 100f).toInt().coerceIn(5, 100)
+                                    Log.w(TAG, "Audio batch ${batchIdx + 1}/$totalBatches failed after auto-retry ($pct%): $msg", e)
+                                    BatchRunResult(
+                                        scripts = emptyList(),
+                                        failedPartIds = batch.map { it.second.id },
+                                        batchErrorMessage = msg
                                     )
                                 }
                             }
-                            val done = completedCount.incrementAndGet()
-                            val pct = ((done.toFloat() / totalBatches) * 100f).toInt().coerceIn(5, 100)
-                            onBatchCompleted(batchParsed, pct)
-                            batchParsed
                         }
                     }
                 }.awaitAll()
             }
 
-            val allParsed = batchResults.flatten().sortedBy { it.partNumber }
-            Result.success(allParsed)
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Audio transcription timed out", e)
-            Result.failure(IllegalStateException("Original audio transcription timed out on a batch. Already-transcribed parts were kept."))
+            val fatalError = batchResults.firstNotNullOfOrNull { it.fatalError }
+            if (fatalError != null) {
+                return AudioTranscriptionOutcome(
+                    scripts = emptyList(),
+                    failedPartIds = scenes.map { it.id },
+                    errorMessage = fatalError.localizedMessage ?: fatalError.message ?: "Gemini API authorization/request error."
+                )
+            }
+
+            val allParsed = batchResults.flatMap { it.scripts }.sortedBy { it.partNumber }
+            val parsedIds = allParsed.map { it.partNumber }.toSet()
+            val allFailedIds = (batchResults.flatMap { it.failedPartIds } +
+                scenes.map { it.id }.filter { it !in parsedIds }).distinct().sorted()
+            val lastErr = batchResults.firstNotNullOfOrNull { it.batchErrorMessage }
+
+            AudioTranscriptionOutcome(
+                scripts = allParsed,
+                failedPartIds = allFailedIds,
+                errorMessage = lastErr
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Audio transcription failed", e)
-            Result.failure(e)
+            AudioTranscriptionOutcome(
+                scripts = emptyList(),
+                failedPartIds = scenes.map { it.id },
+                errorMessage = e.localizedMessage ?: "Audio transcription failed."
+            )
+        }
+    }
+
+    private suspend fun transcribeBatchWithAutoRetry(
+        videoTitle: String,
+        batchIdx: Int,
+        totalBatches: Int,
+        batch: List<Pair<Int, ScenePart>>,
+        effectivePrepared: Map<Int, PreparedSegmentAudio>,
+        audioFilesByPartIndex: Map<Int, File>,
+        sourceLanguage: SourceAudioLanguage,
+        activeKey: String
+    ): Triple<List<GeneratedSceneScript>, List<Int>, String?> {
+        val collected = linkedMapOf<Int, GeneratedSceneScript>()
+        var lastErrorMsg: String? = null
+
+        val primaryAttempt = runCatching {
+            executeSingleAudioTranscriptionCall(
+                videoTitle = videoTitle,
+                batchLabel = "${batchIdx + 1}/$totalBatches",
+                batch = batch,
+                effectivePrepared = effectivePrepared,
+                audioFilesByPartIndex = audioFilesByPartIndex,
+                sourceLanguage = sourceLanguage,
+                activeKey = activeKey
+            )
+        }
+
+        primaryAttempt.onSuccess { items ->
+            items.filter { it.originalSummary.isNotBlank() }.forEach { item ->
+                collected[item.partNumber] = item
+            }
+        }.onFailure { err ->
+            if (err is CancellationException && err !is TimeoutCancellationException) throw err
+            val msg = err.localizedMessage ?: err.message ?: "Batch timed out"
+            lastErrorMsg = msg
+            if (isNonTransientClientOrAuthError(-1, msg)) throw err
+            Log.w(TAG, "Audio batch ${batchIdx + 1}/$totalBatches failed ($msg); running auto-retry...", err)
+        }
+
+        val missingEntries = batch.filter { (_, part) ->
+            val existing = collected[part.id]
+            existing == null || existing.originalSummary.isBlank()
+        }
+
+        if (missingEntries.isNotEmpty()) {
+            for (entry in missingEntries) {
+                currentCoroutineContext().ensureActive()
+                delay(if (batch.size == 1) 1200L else 400L)
+                val singleList = listOf(entry)
+                val retryAttempt = runCatching {
+                    executeSingleAudioTranscriptionCall(
+                        videoTitle = videoTitle,
+                        batchLabel = "Retry Part #${entry.second.id}",
+                        batch = singleList,
+                        effectivePrepared = effectivePrepared,
+                        audioFilesByPartIndex = audioFilesByPartIndex,
+                        sourceLanguage = sourceLanguage,
+                        activeKey = activeKey
+                    )
+                }
+                retryAttempt.onSuccess { items ->
+                    val matched = items.firstOrNull { it.partNumber == entry.second.id && it.originalSummary.isNotBlank() }
+                        ?: items.firstOrNull { it.originalSummary.isNotBlank() }?.copy(partNumber = entry.second.id)
+                    if (matched != null) {
+                        collected[entry.second.id] = matched
+                    } else {
+                        val prep = effectivePrepared[entry.first]
+                        if (prep != null && !prep.hasSpeechSignal) {
+                            collected[entry.second.id] = GeneratedSceneScript(
+                                partNumber = entry.second.id,
+                                originalSummary = "[Music / Silent scene]",
+                                burmeseNarration = ""
+                            )
+                        }
+                    }
+                }.onFailure { err ->
+                    if (err is CancellationException && err !is TimeoutCancellationException) throw err
+                    val msg = err.localizedMessage ?: err.message ?: "Single-part retry timed out"
+                    lastErrorMsg = msg
+                    if (isNonTransientClientOrAuthError(-1, msg)) throw err
+                    Log.w(TAG, "Auto-retry failed for Part #${entry.second.id}: $msg", err)
+                }
+            }
+        }
+
+        val failedIds = batch.map { it.second.id }.filter { id ->
+            collected[id]?.originalSummary.isNullOrBlank()
+        }
+        return Triple(
+            collected.values.sortedBy { it.partNumber },
+            failedIds,
+            if (failedIds.isNotEmpty()) lastErrorMsg else null
+        )
+    }
+
+    private suspend fun executeSingleAudioTranscriptionCall(
+        videoTitle: String,
+        batchLabel: String,
+        batch: List<Pair<Int, ScenePart>>,
+        effectivePrepared: Map<Int, PreparedSegmentAudio>,
+        audioFilesByPartIndex: Map<Int, File>,
+        sourceLanguage: SourceAudioLanguage,
+        activeKey: String
+    ): List<GeneratedSceneScript> {
+        val headerPrompt = buildString {
+            appendLine("You are an expert movie dialogue speech-to-text transcriber.")
+            appendLine("Movie Title: $videoTitle | $batchLabel")
+            appendLine("Source Spoken Language Focus: ${sourceLanguage.promptHint}")
+            appendLine("Task: Listen closely to each attached 20-second audio clip and transcribe ONLY the exact original spoken dialogue/speech in its original language (${sourceLanguage.promptHint}) into 'originalText'.")
+            appendLine("Preserve exact 'partNumber' (${batch.joinToString(", ") { it.second.id.toString() }}) for each part.")
+            appendLine("Do NOT translate into Burmese or another language. Keep exact original words.")
+            appendLine("If a clip has only music, SFX, or silence with no speech, return '[Music / SFX]' or '[Silent scene]'.")
+        }
+
+        val rawJson = if (activeKey.isNotEmpty()) {
+            withTimeout(AUDIO_BATCH_ENVELOPE_TIMEOUT_MS) {
+                val partsJson = JSONArray().apply {
+                    put(JSONObject().put("text", headerPrompt))
+                    for ((partIndex, part) in batch) {
+                        val prepared = effectivePrepared[partIndex]
+                        val fallbackFile = audioFilesByPartIndex[partIndex]
+                        val validAudioFile = (prepared?.wavFile ?: fallbackFile)
+                            ?.takeIf { it.exists() && it.length() > 44L }
+
+                        put(
+                            JSONObject().put(
+                                "text",
+                                buildString {
+                                    append("[Part ${part.id} | ${part.startFormatted}-${part.endFormatted}]")
+                                    if (validAudioFile == null) {
+                                        append(" (No audio file extracted)")
+                                    } else if (prepared != null && !prepared.hasSpeechSignal) {
+                                        append(" (Low speech energy / SFX-ambient clip)")
+                                    }
+                                }
+                            )
+                        )
+                        if (validAudioFile != null) {
+                            val mime = prepared?.geminiMimeType ?: "audio/wav"
+                            val bytes = validAudioFile.readBytes()
+                            if (bytes.size <= 12 * 1024 * 1024) {
+                                put(bytesToInlinePart(bytes, mime))
+                            }
+                        }
+                    }
+                }
+                callGeminiRestJson(
+                    apiKey = activeKey,
+                    partsArray = partsJson,
+                    schemaJson = buildAudioTranscriptionRestSchema(),
+                    primaryTimeoutMs = AUDIO_REST_PRIMARY_TIMEOUT_MS,
+                    fallbackTimeoutMs = AUDIO_REST_FALLBACK_TIMEOUT_MS
+                )
+            }
+        } else {
+            executeFirebaseWithFallback(
+                primaryModel = audioTranscriptionModel,
+                fallbackModel = audioTranscriptionFallbackModel,
+                primaryTimeoutMs = AUDIO_FIREBASE_PRIMARY_TIMEOUT_MS,
+                fallbackTimeoutMs = AUDIO_FIREBASE_FALLBACK_TIMEOUT_MS
+            ) { model ->
+                val accumulated = StringBuilder()
+                model.generateContentStream(
+                    content {
+                        text(headerPrompt)
+                        for ((partIndex, part) in batch) {
+                            val prepared = effectivePrepared[partIndex]
+                            val fallbackFile = audioFilesByPartIndex[partIndex]
+                            val validAudioFile = (prepared?.wavFile ?: fallbackFile)
+                                ?.takeIf { it.exists() && it.length() > 44L }
+
+                            text(
+                                buildString {
+                                    append("[Part ${part.id} | ${part.startFormatted}-${part.endFormatted}]")
+                                    if (validAudioFile == null) {
+                                        append(" (No audio file extracted)")
+                                    } else if (prepared != null && !prepared.hasSpeechSignal) {
+                                        append(" (Low speech energy / SFX-ambient clip)")
+                                    }
+                                }
+                            )
+                            if (validAudioFile != null) {
+                                val mime = prepared?.geminiMimeType ?: "audio/wav"
+                                val bytes = validAudioFile.readBytes()
+                                if (bytes.size <= 12 * 1024 * 1024) {
+                                    inlineData(bytes, mime)
+                                }
+                            }
+                        }
+                    }
+                ).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        accumulated.append(delta)
+                    }
+                }
+                accumulated.toString().trim().ifEmpty {
+                    throw IllegalStateException("Gemini returned an empty transcription response ($batchLabel).")
+                }
+            }
+        }
+
+        val json = JSONObject(rawJson)
+        val partsArray = json.getJSONArray("parts")
+        val validBatchPartIds = batch.map { it.second.id }.toSet()
+        return buildList {
+            for (i in 0 until partsArray.length()) {
+                val item = partsArray.getJSONObject(i)
+                val positionalPartId = batch.getOrNull(i)?.second?.id
+                val rawPartNum = item.optInt("partNumber", positionalPartId ?: (i + 1))
+                val resolvedPartNum = resolveBatchPartNumber(
+                    rawPartNum = rawPartNum,
+                    validBatchPartIds = validBatchPartIds,
+                    positionalPartId = positionalPartId
+                )
+                add(
+                    GeneratedSceneScript(
+                        partNumber = resolvedPartNum,
+                        originalSummary = item.optString("originalText", "").trim(),
+                        burmeseNarration = ""
+                    )
+                )
+            }
         }
     }
 
@@ -317,116 +558,320 @@ class RecapAiRepository(context: Context) {
         parallelWorkers: Int = 3,
         onBatchCompleted: (batchScripts: List<GeneratedSceneScript>, progressPct: Int) -> Unit = { _, _ -> }
     ): Result<List<GeneratedSceneScript>> {
+        val outcome = translatePartsToBurmeseVoiceoverResilient(
+            videoTitle = videoTitle,
+            scenes = scenes,
+            sourceLanguage = sourceLanguage,
+            parallelWorkers = parallelWorkers,
+            onBatchCompleted = onBatchCompleted
+        )
+        return if (outcome.scripts.isEmpty() && outcome.failedPartIds.isNotEmpty()) {
+            Result.failure(
+                IllegalStateException(
+                    outcome.errorMessage ?: "Burmese AI conversion failed or timed out."
+                )
+            )
+        } else {
+            Result.success(outcome.scripts)
+        }
+    }
+
+    suspend fun translatePartsToBurmeseVoiceoverResilient(
+        videoTitle: String,
+        scenes: List<ScenePart>,
+        allScenesForContext: List<ScenePart> = scenes,
+        sourceLanguage: SourceAudioLanguage = SourceAudioLanguage.AUTO,
+        parallelWorkers: Int = 3,
+        onBatchCompleted: (batchScripts: List<GeneratedSceneScript>, progressPct: Int) -> Unit = { _, _ -> }
+    ): BurmeseTranslationOutcome {
         return try {
-            if (scenes.isEmpty()) return Result.success(emptyList())
+            if (scenes.isEmpty()) {
+                return BurmeseTranslationOutcome(scripts = emptyList(), failedPartIds = emptyList())
+            }
             val activeKey = customApiKey.trim()
             if (activeKey.isEmpty()) {
-                ensureFirebaseInitialized(appContext)
-                    ?: return Result.failure(IllegalStateException("Firebase unavailable. Enter your Gemini API Key in the About tab."))
+                val fb = ensureFirebaseInitialized(appContext)
+                if (fb == null) {
+                    return BurmeseTranslationOutcome(
+                        scripts = emptyList(),
+                        failedPartIds = scenes.map { it.id },
+                        errorMessage = "Firebase unavailable. Enter your Gemini API Key in the About tab."
+                    )
+                }
             }
 
-            val indexedBatches = scenes.mapIndexed { idx, part -> idx to part }.chunked(10)
+            val contextIndexById = allScenesForContext.mapIndexed { idx, sc -> sc.id to idx }.toMap()
+            val indexedBatches = scenes.mapIndexed { idx, part -> idx to part }.chunked(TRANSLATION_BATCH_MAX_ITEMS)
             val totalBatches = indexedBatches.size.coerceAtLeast(1)
             val workerCount = parallelWorkers.coerceIn(1, 5)
             val semaphore = Semaphore(workerCount)
             val completedCount = AtomicInteger(0)
 
+            data class TranslationBatchRun(
+                val scripts: List<GeneratedSceneScript>,
+                val failedPartIds: List<Int>,
+                val fatalError: Exception? = null,
+                val batchErrorMessage: String? = null
+            )
+
             val batchResults = coroutineScope {
                 indexedBatches.mapIndexed { batchIdx, batch ->
                     async {
                         semaphore.withPermit {
-                            val firstIdx = batch.first().first
-                            val lastIdx = batch.last().first
-                            val prevHint = scenes.getOrNull(firstIdx - 1)
-                                ?.let { it.burmeseText.ifBlank { it.originalText } }
-                                ?.trim()
-                                ?.takeIf { it.isNotEmpty() }
-                                ?.takeLast(140)
-                            val nextHint = scenes.getOrNull(lastIdx + 1)
-                                ?.let { it.burmeseText.ifBlank { it.originalText } }
-                                ?.trim()
-                                ?.takeIf { it.isNotEmpty() }
-                                ?.take(140)
-
-                            val promptText = buildString {
-                                appendLine("You are an expert Burmese Movie Recap narrator and translator.")
-                                appendLine("Movie Title: $videoTitle | Batch ${batchIdx + 1}/$totalBatches")
-                                appendLine("Source Language Context: ${sourceLanguage.promptHint}")
-                                appendLine("Task: Convert each 20-second part's original dialogue/summary into natural, smooth, engaging spoken Burmese narration (မြန်မာအသံထပ် စကားပြေ) ready for voiceover dubbing.")
-                                appendLine("Return ONLY fluent Burmese spoken narration in 'burmeseNarration' matching each 'partNumber' 1-to-1. Do NOT echo foreign original text.")
-                                appendLine("If a part is silent or music/SFX only (e.g. '[Silent scene]' or '[Music / SFX]'), write a short, cohesive 1-sentence Burmese narrative transition fitting the movie flow.")
-                                if (prevHint != null) {
-                                    appendLine("Previous context before Part ${batch.first().second.id}: $prevHint")
+                            try {
+                                val (parsed, failedIds, errMsg) = translateBatchWithAutoRetry(
+                                    videoTitle = videoTitle,
+                                    batchIdx = batchIdx,
+                                    totalBatches = totalBatches,
+                                    batch = batch,
+                                    allScenesForContext = allScenesForContext,
+                                    contextIndexById = contextIndexById,
+                                    sourceLanguage = sourceLanguage,
+                                    activeKey = activeKey
+                                )
+                                val done = completedCount.incrementAndGet()
+                                val pct = ((done.toFloat() / totalBatches) * 100f).toInt().coerceIn(5, 100)
+                                if (parsed.isNotEmpty()) {
+                                    onBatchCompleted(parsed, pct)
                                 }
-                                if (nextHint != null) {
-                                    appendLine("Upcoming context after Part ${batch.last().second.id}: $nextHint")
-                                }
-                                appendLine()
-                                appendLine("Parts to convert:")
-                                batch.forEach { (_, part) ->
-                                    val inputScript = part.originalText.ifBlank { part.burmeseText }.trim()
-                                        .ifEmpty { "(Continue movie narration smoothly)" }
-                                    appendLine("[Part ${part.id} | ${part.startFormatted}-${part.endFormatted}] $inputScript")
-                                }
-                            }
-
-                            val rawJson = if (activeKey.isNotEmpty()) {
-                                withTimeout(90_000L) {
-                                    val partsJson = JSONArray().put(JSONObject().put("text", promptText))
-                                    callGeminiRestJson(
-                                        apiKey = activeKey,
-                                        partsArray = partsJson,
-                                        schemaJson = buildBurmeseTranslationRestSchema()
+                                TranslationBatchRun(
+                                    scripts = parsed,
+                                    failedPartIds = failedIds,
+                                    batchErrorMessage = errMsg
+                                )
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                val msg = e.localizedMessage ?: e.message ?: "Burmese translation error"
+                                if (isNonTransientClientOrAuthError(-1, msg)) {
+                                    TranslationBatchRun(
+                                        scripts = emptyList(),
+                                        failedPartIds = batch.map { it.second.id },
+                                        fatalError = e,
+                                        batchErrorMessage = msg
                                     )
-                                }
-                            } else {
-                                executeFirebaseWithFallback(burmeseTranslationModel, burmeseTranslationFallbackModel) { model ->
-                                    val accumulated = StringBuilder()
-                                    model.generateContentStream(promptText).collect { chunk ->
-                                        val delta = chunk.text
-                                        if (!delta.isNullOrEmpty()) {
-                                            accumulated.append(delta)
-                                        }
-                                    }
-                                    accumulated.toString().trim().ifEmpty {
-                                        throw IllegalStateException("Gemini returned an empty Burmese translation response on batch ${batchIdx + 1}.")
-                                    }
-                                }
-                            }
-
-                            val json = JSONObject(rawJson)
-                            val partsArray = json.getJSONArray("parts")
-                            val batchParsed = buildList {
-                                for (i in 0 until partsArray.length()) {
-                                    val item = partsArray.getJSONObject(i)
-                                    val fallbackPartNum = batch.getOrNull(i)?.second?.id ?: (i + 1)
-                                    add(
-                                        GeneratedSceneScript(
-                                            partNumber = item.optInt("partNumber", fallbackPartNum),
-                                            originalSummary = "",
-                                            burmeseNarration = item.optString("burmeseNarration", "").trim()
-                                        )
+                                } else {
+                                    completedCount.incrementAndGet()
+                                    Log.w(TAG, "Burmese batch ${batchIdx + 1}/$totalBatches failed after auto-retry: $msg", e)
+                                    TranslationBatchRun(
+                                        scripts = emptyList(),
+                                        failedPartIds = batch.map { it.second.id },
+                                        batchErrorMessage = msg
                                     )
                                 }
                             }
-                            val done = completedCount.incrementAndGet()
-                            val pct = ((done.toFloat() / totalBatches) * 100f).toInt().coerceIn(5, 100)
-                            onBatchCompleted(batchParsed, pct)
-                            batchParsed
                         }
                     }
                 }.awaitAll()
             }
 
-            Result.success(batchResults.flatten().sortedBy { it.partNumber })
-        } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Burmese voiceover translation timed out", e)
-            Result.failure(IllegalStateException("Burmese AI conversion timed out on a batch. Already-converted parts were kept."))
+            val fatalError = batchResults.firstNotNullOfOrNull { it.fatalError }
+            if (fatalError != null) {
+                return BurmeseTranslationOutcome(
+                    scripts = emptyList(),
+                    failedPartIds = scenes.map { it.id },
+                    errorMessage = fatalError.localizedMessage ?: fatalError.message ?: "Gemini API authorization/request error."
+                )
+            }
+
+            val allParsed = batchResults.flatMap { it.scripts }.sortedBy { it.partNumber }
+            val parsedIds = allParsed.map { it.partNumber }.toSet()
+            val allFailedIds = (batchResults.flatMap { it.failedPartIds } +
+                scenes.map { it.id }.filter { it !in parsedIds }).distinct().sorted()
+            val lastErr = batchResults.firstNotNullOfOrNull { it.batchErrorMessage }
+
+            BurmeseTranslationOutcome(
+                scripts = allParsed,
+                failedPartIds = allFailedIds,
+                errorMessage = lastErr
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Burmese voiceover translation failed", e)
-            Result.failure(e)
+            BurmeseTranslationOutcome(
+                scripts = emptyList(),
+                failedPartIds = scenes.map { it.id },
+                errorMessage = e.localizedMessage ?: "Burmese voiceover translation failed."
+            )
+        }
+    }
+
+    private suspend fun translateBatchWithAutoRetry(
+        videoTitle: String,
+        batchIdx: Int,
+        totalBatches: Int,
+        batch: List<Pair<Int, ScenePart>>,
+        allScenesForContext: List<ScenePart>,
+        contextIndexById: Map<Int, Int>,
+        sourceLanguage: SourceAudioLanguage,
+        activeKey: String
+    ): Triple<List<GeneratedSceneScript>, List<Int>, String?> {
+        val collected = linkedMapOf<Int, GeneratedSceneScript>()
+        var lastErrorMsg: String? = null
+
+        val primaryAttempt = runCatching {
+            executeSingleTranslationBatchCall(
+                videoTitle = videoTitle,
+                batchLabel = "Batch ${batchIdx + 1}/$totalBatches",
+                batch = batch,
+                allScenesForContext = allScenesForContext,
+                contextIndexById = contextIndexById,
+                sourceLanguage = sourceLanguage,
+                activeKey = activeKey
+            )
+        }
+
+        primaryAttempt.onSuccess { items ->
+            items.filter { it.burmeseNarration.isNotBlank() }.forEach { item ->
+                collected[item.partNumber] = item
+            }
+        }.onFailure { err ->
+            if (err is CancellationException && err !is TimeoutCancellationException) throw err
+            val msg = err.localizedMessage ?: err.message ?: "Translation batch timed out"
+            lastErrorMsg = msg
+            if (isNonTransientClientOrAuthError(-1, msg)) throw err
+            Log.w(TAG, "Translation batch ${batchIdx + 1}/$totalBatches failed ($msg); running 1-by-1 auto-retry...", err)
+        }
+
+        val missingEntries = batch.filter { (_, part) ->
+            val existing = collected[part.id]
+            existing == null || existing.burmeseNarration.isBlank()
+        }
+
+        if (missingEntries.isNotEmpty()) {
+            for (entry in missingEntries) {
+                currentCoroutineContext().ensureActive()
+                delay(if (batch.size == 1) 1200L else 350L)
+                val singleRetry = runCatching {
+                    executeSingleTranslationBatchCall(
+                        videoTitle = videoTitle,
+                        batchLabel = "Retry Part #${entry.second.id}",
+                        batch = listOf(entry),
+                        allScenesForContext = allScenesForContext,
+                        contextIndexById = contextIndexById,
+                        sourceLanguage = sourceLanguage,
+                        activeKey = activeKey
+                    )
+                }
+                singleRetry.onSuccess { items ->
+                    val matched = items.firstOrNull { it.partNumber == entry.second.id && it.burmeseNarration.isNotBlank() }
+                        ?: items.firstOrNull { it.burmeseNarration.isNotBlank() }?.copy(partNumber = entry.second.id)
+                    if (matched != null) {
+                        collected[entry.second.id] = matched
+                    }
+                }.onFailure { err ->
+                    if (err is CancellationException && err !is TimeoutCancellationException) throw err
+                    val msg = err.localizedMessage ?: err.message ?: "Single-part Burmese translation timed out"
+                    lastErrorMsg = msg
+                    if (isNonTransientClientOrAuthError(-1, msg)) throw err
+                    Log.w(TAG, "Auto-retry Burmese translation failed for Part #${entry.second.id}: $msg", err)
+                }
+            }
+        }
+
+        val failedIds = batch.map { it.second.id }.filter { id ->
+            collected[id]?.burmeseNarration.isNullOrBlank()
+        }
+        return Triple(
+            collected.values.sortedBy { it.partNumber },
+            failedIds,
+            if (failedIds.isNotEmpty()) lastErrorMsg else null
+        )
+    }
+
+    private suspend fun executeSingleTranslationBatchCall(
+        videoTitle: String,
+        batchLabel: String,
+        batch: List<Pair<Int, ScenePart>>,
+        allScenesForContext: List<ScenePart>,
+        contextIndexById: Map<Int, Int>,
+        sourceLanguage: SourceAudioLanguage,
+        activeKey: String
+    ): List<GeneratedSceneScript> {
+        val firstPartId = batch.first().second.id
+        val lastPartId = batch.last().second.id
+        val firstCtxIdx = contextIndexById[firstPartId] ?: batch.first().first
+        val lastCtxIdx = contextIndexById[lastPartId] ?: batch.last().first
+
+        val prevHint = allScenesForContext.getOrNull(firstCtxIdx - 1)
+            ?.let { it.burmeseText.ifBlank { it.originalText } }
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.takeLast(140)
+        val nextHint = allScenesForContext.getOrNull(lastCtxIdx + 1)
+            ?.let { it.burmeseText.ifBlank { it.originalText } }
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.take(140)
+
+        val promptText = buildString {
+            appendLine("You are an expert Burmese Movie Recap narrator and translator.")
+            appendLine("Movie Title: $videoTitle | $batchLabel")
+            appendLine("Source Language Context: ${sourceLanguage.promptHint}")
+            appendLine("Task: Convert each 20-second part's original dialogue/summary into natural, smooth, engaging spoken Burmese narration (မြန်မာအသံထပ် စကားပြေ) ready for voiceover dubbing.")
+            appendLine("Preserve exact 'partNumber' (${batch.joinToString(", ") { it.second.id.toString() }}) 1-to-1. Do NOT echo foreign original text.")
+            appendLine("If a part is silent or music/SFX only (e.g. '[Silent scene]' or '[Music / SFX]'), write a short, cohesive 1-sentence Burmese narrative transition fitting the movie flow.")
+            if (prevHint != null) {
+                appendLine("Previous context before Part $firstPartId: $prevHint")
+            }
+            if (nextHint != null) {
+                appendLine("Upcoming context after Part $lastPartId: $nextHint")
+            }
+            appendLine()
+            appendLine("Parts to convert:")
+            batch.forEach { (_, part) ->
+                val inputScript = part.originalText.ifBlank { part.burmeseText }.trim()
+                    .ifEmpty { "(Continue movie narration smoothly)" }
+                appendLine("[Part ${part.id} | ${part.startFormatted}-${part.endFormatted}] $inputScript")
+            }
+        }
+
+        val rawJson = if (activeKey.isNotEmpty()) {
+            withTimeout(TRANSLATION_BATCH_ENVELOPE_TIMEOUT_MS) {
+                val partsJson = JSONArray().put(JSONObject().put("text", promptText))
+                callGeminiRestJson(
+                    apiKey = activeKey,
+                    partsArray = partsJson,
+                    schemaJson = buildBurmeseTranslationRestSchema()
+                )
+            }
+        } else {
+            executeFirebaseWithFallback(burmeseTranslationModel, burmeseTranslationFallbackModel) { model ->
+                val accumulated = StringBuilder()
+                model.generateContentStream(promptText).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        accumulated.append(delta)
+                    }
+                }
+                accumulated.toString().trim().ifEmpty {
+                    throw IllegalStateException("Gemini returned an empty Burmese translation response ($batchLabel).")
+                }
+            }
+        }
+
+        val json = JSONObject(rawJson)
+        val partsArray = json.getJSONArray("parts")
+        val validBatchPartIds = batch.map { it.second.id }.toSet()
+        return buildList {
+            for (i in 0 until partsArray.length()) {
+                val item = partsArray.getJSONObject(i)
+                val positionalPartId = batch.getOrNull(i)?.second?.id
+                val rawPartNum = item.optInt("partNumber", positionalPartId ?: (i + 1))
+                val resolvedPartNum = resolveBatchPartNumber(
+                    rawPartNum = rawPartNum,
+                    validBatchPartIds = validBatchPartIds,
+                    positionalPartId = positionalPartId
+                )
+                add(
+                    GeneratedSceneScript(
+                        partNumber = resolvedPartNum,
+                        originalSummary = "",
+                        burmeseNarration = item.optString("burmeseNarration", "").trim()
+                    )
+                )
+            }
         }
     }
 
@@ -547,13 +992,15 @@ class RecapAiRepository(context: Context) {
     private suspend fun executeFirebaseWithFallback(
         primaryModel: GenerativeModel,
         fallbackModel: GenerativeModel,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
         block: suspend (GenerativeModel) -> String
     ): String {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
+            return withTimeout(primaryTimeoutMs) { block(primaryModel) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary Firebase Gemini model ($PRIMARY_MODEL) timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back to $FALLBACK_MODEL", e)
+            Log.w(TAG, "Primary Firebase Gemini model ($PRIMARY_MODEL) timed out after ${primaryTimeoutMs}ms; falling back to $FALLBACK_MODEL", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -562,13 +1009,15 @@ class RecapAiRepository(context: Context) {
             }
             Log.w(TAG, "Primary Firebase Gemini model ($PRIMARY_MODEL) hit transient error (${e.message}); falling back to $FALLBACK_MODEL", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
+        return withTimeout(fallbackTimeoutMs) { block(fallbackModel) }
     }
 
     private suspend fun callGeminiRestJson(
         apiKey: String,
         partsArray: JSONArray,
-        schemaJson: JSONObject
+        schemaJson: JSONObject,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS
     ): String = withContext(Dispatchers.IO) {
         val modelCandidates = listOf(PRIMARY_MODEL, REST_SECONDARY_MODEL, FALLBACK_MODEL)
         var lastError: Exception? = null
@@ -598,7 +1047,7 @@ class RecapAiRepository(context: Context) {
                     conn = (url.openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         connectTimeout = 15_000
-                        readTimeout = if (modelIndex == 0) PRIMARY_TIMEOUT_MS.toInt() else FALLBACK_TIMEOUT_MS.toInt()
+                        readTimeout = if (modelIndex == 0) primaryTimeoutMs.toInt() else fallbackTimeoutMs.toInt()
                         doOutput = true
                         setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                         setRequestProperty("x-goog-api-key", apiKey)
@@ -646,6 +1095,25 @@ class RecapAiRepository(context: Context) {
                     throw e
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: SocketTimeoutException) {
+                    currentCoroutineContext().ensureActive()
+                    lastError = e
+                    Log.w(TAG, "Model $modelId socket read timed out (attempt $attempt/$maxAttempts): ${e.message}")
+                    if (attempt < maxAttempts) {
+                        delay(attempt * 1200L)
+                        continue
+                    }
+                    if (modelIndex < modelCandidates.lastIndex) break
+                    throw e
+                } catch (e: InterruptedIOException) {
+                    currentCoroutineContext().ensureActive()
+                    lastError = e
+                    if (attempt < maxAttempts) {
+                        delay(attempt * 1200L)
+                        continue
+                    }
+                    if (modelIndex < modelCandidates.lastIndex) break
+                    throw e
                 } catch (e: Exception) {
                     lastError = e
                     val msg = e.message.orEmpty()
@@ -669,7 +1137,9 @@ class RecapAiRepository(context: Context) {
     }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
+        if (e is RequestTimeoutException || e is QuotaExceededException ||
+            e is SocketTimeoutException || e is InterruptedIOException
+        ) {
             return true
         }
         val msg = e.message.orEmpty()
@@ -759,9 +1229,28 @@ class RecapAiRepository(context: Context) {
         const val REST_SECONDARY_MODEL = "gemini-3.8-flash"
         const val PRIMARY_TIMEOUT_MS = 25_000L
         const val FALLBACK_TIMEOUT_MS = 35_000L
+        const val AUDIO_BATCH_MAX_ITEMS = 2
+        const val AUDIO_BATCH_MAX_BYTES = 2_600_000L
+        const val TRANSLATION_BATCH_MAX_ITEMS = 5
+        const val AUDIO_REST_PRIMARY_TIMEOUT_MS = 45_000L
+        const val AUDIO_REST_FALLBACK_TIMEOUT_MS = 50_000L
+        const val AUDIO_FIREBASE_PRIMARY_TIMEOUT_MS = 35_000L
+        const val AUDIO_FIREBASE_FALLBACK_TIMEOUT_MS = 45_000L
+        const val AUDIO_BATCH_ENVELOPE_TIMEOUT_MS = 160_000L
+        const val TRANSLATION_BATCH_ENVELOPE_TIMEOUT_MS = 125_000L
         const val STRUCTURED_MAX_OUTPUT_TOKENS = 8192
 
-        private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|500|502|503|504)\\b")
+        fun resolveBatchPartNumber(
+            rawPartNum: Int,
+            validBatchPartIds: Set<Int>,
+            positionalPartId: Int?
+        ): Int = when {
+            rawPartNum in validBatchPartIds -> rawPartNum
+            positionalPartId != null -> positionalPartId
+            else -> rawPartNum
+        }
+
+        private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:408|429|500|502|503|504)\\b")
         private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
         private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
             "high demand",
@@ -774,7 +1263,11 @@ class RecapAiRepository(context: Context) {
             "quota",
             "rate limit",
             "too many requests",
-            "deadline exceeded"
+            "deadline exceeded",
+            "timed out",
+            "timeout",
+            "connection reset",
+            "broken pipe"
         )
 
         fun thinkingLevelNameForModel(modelId: String): String =

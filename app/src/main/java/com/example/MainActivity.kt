@@ -445,6 +445,8 @@ fun HmaRecapApp(
                                             onSelectSourceLanguage = { studioViewModel.setSourceAudioLanguage(it) },
                                             onSelectParallelWorkers = { studioViewModel.setParallelWorkers(it) },
                                             onRunStep2CutAndNarrate = { studioViewModel.runStep2SilenceCutSplitAndNarration() },
+                                            onRetryMissingParts = { studioViewModel.retryMissingOriginalTextInStep2() },
+                                            onRetrySinglePart = { studioViewModel.retrySinglePartOriginalTextInStep2(it) },
                                             onPreviewSplitPart = { studioViewModel.previewSplitSegmentInStep2(it) },
                                             onScrubSplitPreview = { studioViewModel.scrubSplitPreview(it) },
                                             onCancelJob = { studioViewModel.cancelActiveJob() },
@@ -459,6 +461,7 @@ fun HmaRecapApp(
                                             onSelectSourceLanguage = { studioViewModel.setSourceAudioLanguage(it) },
                                             onSelectParallelWorkers = { studioViewModel.setParallelWorkers(it) },
                                             onExtractAndTranslate = { studioViewModel.runStep3ExtractAudioAndTranslate() },
+                                            onRetryMissingBurmese = { studioViewModel.retryMissingBurmeseTranslationInStep3() },
                                             onCancelJob = { studioViewModel.cancelActiveJob() },
                                             onCopyAll = {
                                                 val payload = studioViewModel.buildCopyAllPayload()
@@ -507,7 +510,11 @@ fun HmaRecapApp(
                                             onBackToStep3 = { studioViewModel.setStudioStep(3) },
                                             onGoToStep1 = { studioViewModel.setStudioStep(1) },
                                             onToggleAutoVideoSpeedSync = { studioViewModel.toggleAutoVideoSpeedSync(it) },
-                                            onDubAllParts = { studioViewModel.runStep4DubAllParts() },
+                                            onDubAllParts = { studioViewModel.runStep4DubAllParts(resumeMissingOnly = false) },
+                                            onResumeMissingDubParts = { studioViewModel.runStep4DubAllParts(resumeMissingOnly = true) },
+                                            onRedubSinglePart = { part ->
+                                                studioViewModel.applySpeedAndRedubSinglePart(part.id, part.manualVideoSpeed)
+                                            },
                                             onCancelJob = { studioViewModel.cancelActiveJob() },
                                             onSelectDubbedPart = { studioViewModel.selectDubbedPartInStep4(it) },
                                             onScrubDubbedPreview = { studioViewModel.scrubDubbedPreview(it) },

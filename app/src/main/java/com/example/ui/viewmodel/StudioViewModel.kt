@@ -506,6 +506,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 copyPromptSynced = false,
                 pasteTranslationSynced = false,
                 step3ScriptConfirmed = false,
+                retranscribingPartId = null,
                 redubbingPartId = null,
                 audioTranslateState = AudioTranslateUiState.Idle,
                 dubbingState = DubbingUiState.Idle,
@@ -1112,7 +1113,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
 
-                val aiResult = aiRepo.transcribeOriginalAudioParts(
+                val outcome = aiRepo.transcribeOriginalAudioPartsResilient(
                     videoTitle = latestConfig.videoName,
                     scenes = scenesWithAudioPaths,
                     audioFilesByPartIndex = extractedMap,
@@ -1149,61 +1150,94 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 )
 
-                aiResult.onSuccess { transcribedParts ->
-                    val audioPathsByIndex = extractedMap.mapValues { (_, file) -> file.absolutePath }
-                    val transcribedScenes = mergeOriginalTranscriptionPreservingBurmese(
-                        existingScenes = _uiState.value.scenes,
-                        transcribedParts = transcribedParts,
-                        extractedAudioPathsByIndex = audioPathsByIndex,
-                        fallbackByIndex = true
-                    )
+                val audioPathsByIndex = extractedMap.mapValues { (_, file) -> file.absolutePath }
+                val transcribedScenes = mergeOriginalTranscriptionPreservingBurmese(
+                    existingScenes = _uiState.value.scenes,
+                    transcribedParts = outcome.scripts,
+                    extractedAudioPathsByIndex = audioPathsByIndex,
+                    fallbackByIndex = false
+                )
 
+                if (outcome.scripts.isEmpty() && outcome.failedPartIds.isNotEmpty()) {
+                    val errMsg = outcome.errorMessage ?: "Gemini original text extraction timed out or failed. Tap Retry in Step 2."
+                    Log.e(TAG, "Step 2 AI original transcription failed on all parts: $errMsg")
                     segmentRepo.updateBatchStatus(
                         projectKey = projectKey,
                         partNumbers = transcribedScenes.map { it.id },
-                        status = SegmentProcessingStatus.TRANSLATING,
-                        progressPercent = 100,
-                        stageMessage = "Original text & WAV ready — open Step 3 to translate"
-                    )
-
-                    val firstSnippet = transcribedScenes.firstOrNull { it.originalText.isNotBlank() }?.originalText
-                    val outputPreview = buildString {
-                        if (plan.removedSilenceCount > 0) {
-                            appendLine("Media3 cut ${plan.removedSilenceCount} silent gap(s) ≥3s (${plan.removedSilenceSec}s cut), split ${transcribedScenes.size} × 20s MP4s & extracted original dialogue from ${extractedMap.size} WAV clips.")
-                        } else {
-                            appendLine("Media3 scanned audio (0 silent gaps ≥3s), split ${transcribedScenes.size} × 20s MP4s & extracted original dialogue from ${extractedMap.size} WAV clips.")
-                        }
-                        if (!firstSnippet.isNullOrBlank()) {
-                            appendLine("Part #1: $firstSnippet")
-                        }
-                    }.trim()
-
-                    _uiState.update {
-                        it.copy(
-                            scenes = transcribedScenes,
-                            step3ScriptConfirmed = false,
-                            aiState = AiUiState.Success(
-                                badgeText = "Media3 Split + Original Text Ready",
-                                metaText = "Cut ${plan.removedSilenceCount} gaps • ${transcribedScenes.size} × 20s MP4s • ${extractedMap.size} WAVs",
-                                outputText = outputPreview
-                            )
-                        )
-                    }
-                    emitToast("Media3 split ${transcribedScenes.size} × 20s MP4s & extracted original text!")
-                }.onFailure { err ->
-                    Log.e(TAG, "Step 2 AI original transcription error", err)
-                    val errMsg = err.localizedMessage ?: "Gemini original text extraction failed. Please check network & try again."
-                    segmentRepo.updateBatchStatus(
-                        projectKey = projectKey,
-                        partNumbers = scenesWithAudioPaths.map { it.id },
                         status = SegmentProcessingStatus.FAILED,
                         progressPercent = 0,
                         stageMessage = errMsg
                     )
                     _uiState.update {
                         it.copy(
+                            scenes = transcribedScenes,
                             aiState = AiUiState.Error(errMsg)
                         )
+                    }
+                } else {
+                    val failedSet = outcome.failedPartIds.toSet()
+                    val succeededPartNums = transcribedScenes.filter { it.id !in failedSet }.map { it.id }
+                    val failedPartNums = transcribedScenes.filter { it.id in failedSet }.map { it.id }
+                    if (succeededPartNums.isNotEmpty()) {
+                        segmentRepo.updateBatchStatus(
+                            projectKey = projectKey,
+                            partNumbers = succeededPartNums,
+                            status = SegmentProcessingStatus.TRANSLATING,
+                            progressPercent = 100,
+                            stageMessage = "Original text & WAV ready — open Step 3 to translate"
+                        )
+                    }
+                    if (failedPartNums.isNotEmpty()) {
+                        segmentRepo.updateBatchStatus(
+                            projectKey = projectKey,
+                            partNumbers = failedPartNums,
+                            status = SegmentProcessingStatus.FAILED,
+                            progressPercent = 0,
+                            stageMessage = outcome.errorMessage ?: "Timed out — tap Retry in Step 2"
+                        )
+                    }
+
+                    val textCount = transcribedScenes.count { it.originalText.isNotBlank() }
+                    val firstSnippet = transcribedScenes.firstOrNull { it.originalText.isNotBlank() }?.originalText
+                    val outputPreview = buildString {
+                        if (plan.removedSilenceCount > 0) {
+                            appendLine("Media3 cut ${plan.removedSilenceCount} silent gap(s) ≥3s (${plan.removedSilenceSec}s cut), split ${transcribedScenes.size} × 20s MP4s & extracted text for $textCount/${transcribedScenes.size} parts.")
+                        } else {
+                            appendLine("Media3 scanned audio (0 silent gaps ≥3s), split ${transcribedScenes.size} × 20s MP4s & extracted text for $textCount/${transcribedScenes.size} parts.")
+                        }
+                        if (failedPartNums.isNotEmpty()) {
+                            appendLine("Missed Part(s): ${failedPartNums.joinToString(", ") { "#$it" }} — tap Retry Missing Text below.")
+                        } else if (!firstSnippet.isNullOrBlank()) {
+                            appendLine("Part #1: $firstSnippet")
+                        }
+                    }.trim()
+
+                    val badgeText = if (failedPartNums.isEmpty()) {
+                        "Media3 Split + Original Text Ready"
+                    } else {
+                        "Partial Original Text ($textCount/${transcribedScenes.size})"
+                    }
+                    val metaText = if (failedPartNums.isEmpty()) {
+                        "Cut ${plan.removedSilenceCount} gaps • ${transcribedScenes.size} × 20s MP4s • ${extractedMap.size} WAVs"
+                    } else {
+                        "${failedPartNums.size} missed • Tap Retry Missing"
+                    }
+
+                    _uiState.update {
+                        it.copy(
+                            scenes = transcribedScenes,
+                            step3ScriptConfirmed = false,
+                            aiState = AiUiState.Success(
+                                badgeText = badgeText,
+                                metaText = metaText,
+                                outputText = outputPreview
+                            )
+                        )
+                    }
+                    if (failedPartNums.isEmpty()) {
+                        emitToast("Media3 split ${transcribedScenes.size} × 20s MP4s & extracted original text!")
+                    } else {
+                        emitToast("Extracted $textCount/${transcribedScenes.size} parts; tap Retry Missing Text for remaining ${failedPartNums.size}.")
                     }
                 }
             } catch (e: CancellationException) {
@@ -1213,6 +1247,302 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(aiState = AiUiState.Error(e.localizedMessage ?: "Unexpected AI error"))
                 }
+            }
+        }
+    }
+
+    fun retryMissingOriginalTextInStep2() {
+        val state = _uiState.value
+        if (state.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(state.language))
+            return
+        }
+        val sourceUri = state.selectedVideoUri ?: run {
+            emitToast("Select a movie video in Step (1) first")
+            return
+        }
+        val missingIndices = state.scenes.indices.filter { idx ->
+            val p = state.scenes[idx]
+            p.originalText.isBlank() && p.burmeseText.isBlank()
+        }
+        if (missingIndices.isEmpty()) {
+            emitToast("All parts already have extracted text")
+            return
+        }
+
+        activeRenderJob?.cancel()
+        voiceoverManager.stop()
+
+        activeRenderJob = viewModelScope.launch {
+            val projectKey = sourceUri.toString()
+            _currentProjectKey.value = projectKey
+            try {
+                _uiState.update {
+                    it.copy(
+                        aiState = AiUiState.Loading(
+                            "Retrying original text for ${missingIndices.size} missing part(s)..."
+                        )
+                    )
+                }
+
+                val audioDir = File(appContext.cacheDir, "extracted_audio")
+                val targetScenes = missingIndices.map { state.scenes[it] }
+                val audioFilesByTargetIdx = mutableMapOf<Int, File>()
+                val extractedPathsBySceneId = mutableMapOf<Int, String>()
+
+                targetScenes.forEachIndexed { targetIdx, part ->
+                    val existingWav = part.extractedAudioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 44L }
+                    val wavFile = existingWav ?: SegmentAudioPrepService.extractSinglePartAudioSafe(
+                        context = appContext,
+                        sourceUri = sourceUri,
+                        part = part,
+                        outputDir = audioDir
+                    )
+                    if (wavFile != null && wavFile.exists() && wavFile.length() > 44L) {
+                        audioFilesByTargetIdx[targetIdx] = wavFile
+                        extractedPathsBySceneId[part.id] = wavFile.absolutePath
+                    }
+                }
+
+                if (extractedPathsBySceneId.isNotEmpty()) {
+                    _uiState.update { current ->
+                        current.copy(
+                            scenes = current.scenes.map { sc ->
+                                val newPath = extractedPathsBySceneId[sc.id]
+                                if (newPath != null) sc.copy(extractedAudioPath = newPath) else sc
+                            }
+                        )
+                    }
+                }
+
+                val latest = _uiState.value
+                val outcome = aiRepo.transcribeOriginalAudioPartsResilient(
+                    videoTitle = latest.videoName,
+                    scenes = targetScenes,
+                    audioFilesByPartIndex = audioFilesByTargetIdx,
+                    sourceLanguage = latest.sourceAudioLanguage,
+                    parallelWorkers = latest.parallelWorkers,
+                    onBatchCompleted = { batchScripts, batchPct ->
+                        _uiState.update { current ->
+                            val updatedScenes = mergeOriginalTranscriptionPreservingBurmese(
+                                existingScenes = current.scenes,
+                                transcribedParts = batchScripts,
+                                fallbackByIndex = false
+                            )
+                            current.copy(
+                                scenes = updatedScenes,
+                                aiState = if (current.aiState is AiUiState.Loading) {
+                                    AiUiState.Loading("Retrying missing original text ($batchPct%)...")
+                                } else {
+                                    current.aiState
+                                }
+                            )
+                        }
+                        viewModelScope.launch {
+                            segmentRepo.updateBatchStatus(
+                                projectKey = projectKey,
+                                partNumbers = batchScripts.map { it.partNumber },
+                                status = SegmentProcessingStatus.TRANSLATING,
+                                progressPercent = 100,
+                                stageMessage = "Original dialogue extracted (ready for Step 3)"
+                            )
+                        }
+                    }
+                )
+
+                val finalScenes = mergeOriginalTranscriptionPreservingBurmese(
+                    existingScenes = _uiState.value.scenes,
+                    transcribedParts = outcome.scripts,
+                    fallbackByIndex = false
+                )
+                val stillMissing = finalScenes.filter { it.originalText.isBlank() && it.burmeseText.isBlank() }
+                val textReadyCount = finalScenes.count { it.originalText.isNotBlank() || it.burmeseText.isNotBlank() }
+
+                if (outcome.scripts.isEmpty() && textReadyCount == 0) {
+                    val errMsg = outcome.errorMessage ?: "Retry failed. Check network or Gemini API Key."
+                    segmentRepo.updateBatchStatus(
+                        projectKey = projectKey,
+                        partNumbers = targetScenes.map { it.id },
+                        status = SegmentProcessingStatus.FAILED,
+                        progressPercent = 0,
+                        stageMessage = errMsg
+                    )
+                    _uiState.update { it.copy(scenes = finalScenes, aiState = AiUiState.Error(errMsg)) }
+                    emitToast(errMsg)
+                } else {
+                    if (outcome.scripts.isNotEmpty()) {
+                        segmentRepo.updateBatchStatus(
+                            projectKey = projectKey,
+                            partNumbers = outcome.scripts.map { it.partNumber },
+                            status = SegmentProcessingStatus.TRANSLATING,
+                            progressPercent = 100,
+                            stageMessage = "Original text & WAV ready — open Step 3 to translate"
+                        )
+                    }
+                    if (stillMissing.isNotEmpty()) {
+                        segmentRepo.updateBatchStatus(
+                            projectKey = projectKey,
+                            partNumbers = stillMissing.map { it.id },
+                            status = SegmentProcessingStatus.FAILED,
+                            progressPercent = 0,
+                            stageMessage = outcome.errorMessage ?: "Timed out — tap Retry"
+                        )
+                    }
+                    val firstSnippet = finalScenes.firstOrNull { it.originalText.isNotBlank() }?.originalText
+                    _uiState.update {
+                        it.copy(
+                            scenes = finalScenes,
+                            aiState = AiUiState.Success(
+                                badgeText = if (stillMissing.isEmpty()) {
+                                    "Media3 Split + Original Text Ready"
+                                } else {
+                                    "Partial Original Text ($textReadyCount/${finalScenes.size})"
+                                },
+                                metaText = if (stillMissing.isEmpty()) {
+                                    "$textReadyCount/${finalScenes.size} Text Ready"
+                                } else {
+                                    "${stillMissing.size} missed • Tap Retry Missing"
+                                },
+                                outputText = if (stillMissing.isEmpty()) {
+                                    firstSnippet?.let { snippet -> "Part #1: $snippet" } ?: "All parts extracted cleanly."
+                                } else {
+                                    "Extracted $textReadyCount/${finalScenes.size} parts. Still missing: ${stillMissing.joinToString(", ") { "#${it.id}" }}."
+                                }
+                            )
+                        )
+                    }
+                    if (stillMissing.isEmpty()) {
+                        emitToast("Successfully extracted original text for all ${finalScenes.size} parts!")
+                    } else {
+                        emitToast("Recovered ${outcome.scripts.size} part(s); ${stillMissing.size} still missing.")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Retry missing Step 2 parts error", e)
+                val msg = e.localizedMessage ?: "Retry failed"
+                _uiState.update { it.copy(aiState = AiUiState.Error(msg)) }
+                emitToast(msg)
+            }
+        }
+    }
+
+    fun retrySinglePartOriginalTextInStep2(part: ScenePart) {
+        val state = _uiState.value
+        if (state.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(state.language))
+            return
+        }
+        val sourceUri = state.selectedVideoUri ?: run {
+            emitToast("Select a movie video in Step (1) first")
+            return
+        }
+        val projectKey = sourceUri.toString()
+        _currentProjectKey.value = projectKey
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(retranscribingPartId = part.id) }
+            try {
+                var audioFile = part.extractedAudioPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 44L }
+                if (audioFile == null) {
+                    segmentRepo.updateSegmentStatus(
+                        projectKey = projectKey,
+                        partNumber = part.id,
+                        status = SegmentProcessingStatus.EXTRACTING_AUDIO,
+                        progressPercent = 35,
+                        stageMessage = "Extracting audio clip for Part #${part.id}..."
+                    )
+                    val audioDir = File(appContext.cacheDir, "extracted_audio")
+                    audioFile = SegmentAudioPrepService.extractSinglePartAudioSafe(
+                        context = appContext,
+                        sourceUri = sourceUri,
+                        part = part,
+                        outputDir = audioDir
+                    )
+                }
+
+                segmentRepo.updateSegmentStatus(
+                    projectKey = projectKey,
+                    partNumber = part.id,
+                    status = SegmentProcessingStatus.TRANSLATING,
+                    progressPercent = 65,
+                    stageMessage = "Extracting original text for Part #${part.id}..."
+                )
+
+                val outcome = aiRepo.transcribeOriginalAudioPartsResilient(
+                    videoTitle = state.videoName,
+                    scenes = listOf(part),
+                    audioFilesByPartIndex = audioFile?.let { mapOf(0 to it) }.orEmpty(),
+                    sourceLanguage = state.sourceAudioLanguage,
+                    parallelWorkers = 1
+                )
+
+                val extracted = outcome.scripts.firstOrNull { it.originalSummary.isNotBlank() }
+                if (extracted != null) {
+                    segmentRepo.updateSegmentStatus(
+                        projectKey = projectKey,
+                        partNumber = part.id,
+                        status = SegmentProcessingStatus.TRANSLATING,
+                        progressPercent = 100,
+                        stageMessage = "Original dialogue extracted (ready for Step 3)"
+                    )
+                    _uiState.update { current ->
+                        val updatedScenes = current.scenes.map { existing ->
+                            if (existing.id == part.id) {
+                                existing.copy(
+                                    originalText = extracted.originalSummary,
+                                    extractedAudioPath = audioFile?.absolutePath ?: existing.extractedAudioPath
+                                )
+                            } else {
+                                existing
+                            }
+                        }
+                        val textReadyCount = updatedScenes.count { it.originalText.isNotBlank() || it.burmeseText.isNotBlank() }
+                        val missingCount = updatedScenes.size - textReadyCount
+                        val refreshedAiState = if (current.aiState is AiUiState.Error ||
+                            (current.aiState is AiUiState.Success && current.scenes.any { it.splitVideoPath != null })
+                        ) {
+                            AiUiState.Success(
+                                badgeText = if (missingCount == 0) {
+                                    "Media3 Split + Original Text Ready"
+                                } else {
+                                    "Partial Original Text ($textReadyCount/${updatedScenes.size})"
+                                },
+                                metaText = if (missingCount == 0) {
+                                    "$textReadyCount/${updatedScenes.size} Text Ready"
+                                } else {
+                                    "$missingCount missed • Tap Retry Missing"
+                                },
+                                outputText = "Part #${part.id}: ${extracted.originalSummary}"
+                            )
+                        } else {
+                            current.aiState
+                        }
+                        current.copy(
+                            scenes = updatedScenes,
+                            retranscribingPartId = null,
+                            aiState = refreshedAiState
+                        )
+                    }
+                    emitToast("Extracted original text for Part #${part.id}!")
+                } else {
+                    val errMsg = outcome.errorMessage ?: "Unable to transcribe Part #${part.id}"
+                    segmentRepo.updateSegmentStatus(
+                        projectKey = projectKey,
+                        partNumber = part.id,
+                        status = SegmentProcessingStatus.FAILED,
+                        progressPercent = 0,
+                        stageMessage = errMsg
+                    )
+                    _uiState.update { it.copy(retranscribingPartId = null) }
+                    emitToast("Part #${part.id} failed: $errMsg")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(retranscribingPartId = null) }
+                emitToast("Part #${part.id} failed: ${e.localizedMessage ?: "Error"}")
             }
         }
     }
@@ -1363,7 +1693,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         )
                     }
-                    val preTranscribe = aiRepo.transcribeOriginalAudioParts(
+                    val preOutcome = aiRepo.transcribeOriginalAudioPartsResilient(
                         videoTitle = state.videoName,
                         scenes = scenesToTranslate,
                         audioFilesByPartIndex = extractedMap,
@@ -1371,17 +1701,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         sourceLanguage = state.sourceAudioLanguage,
                         parallelWorkers = state.parallelWorkers
                     )
-                    preTranscribe.onSuccess { parts ->
-                        val audioPathsByIndex = extractedMap.mapValues { (_, file) -> file.absolutePath }
-                        scenesToTranslate = mergeOriginalTranscriptionPreservingBurmese(
-                            existingScenes = scenesToTranslate,
-                            transcribedParts = parts,
-                            extractedAudioPathsByIndex = audioPathsByIndex,
-                            fallbackByIndex = true
-                        )
-                        _uiState.update { it.copy(scenes = scenesToTranslate) }
-                    }.onFailure { err ->
-                        val errMsg = err.localizedMessage ?: "Original dialogue extraction failed."
+                    if (preOutcome.scripts.isEmpty() && preOutcome.failedPartIds.isNotEmpty()) {
+                        val errMsg = preOutcome.errorMessage ?: "Original dialogue extraction failed."
                         segmentRepo.updateBatchStatus(
                             projectKey = projectKey,
                             partNumbers = scenesToTranslate.map { it.id },
@@ -1391,6 +1712,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         )
                         _uiState.update { it.copy(audioTranslateState = AudioTranslateUiState.Error(errMsg)) }
                         return@launch
+                    } else {
+                        val audioPathsByIndex = extractedMap.mapValues { (_, file) -> file.absolutePath }
+                        scenesToTranslate = mergeOriginalTranscriptionPreservingBurmese(
+                            existingScenes = scenesToTranslate,
+                            transcribedParts = preOutcome.scripts,
+                            extractedAudioPathsByIndex = audioPathsByIndex,
+                            fallbackByIndex = false
+                        )
+                        _uiState.update { it.copy(scenes = scenesToTranslate) }
                     }
                 }
 
@@ -1413,9 +1743,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 val basePct = if (needsInitialTranscription) 55 else 15
-                val translateResult = aiRepo.translatePartsToBurmeseVoiceover(
+                val translateOutcome = aiRepo.translatePartsToBurmeseVoiceoverResilient(
                     videoTitle = latestState.videoName,
                     scenes = scenesToTranslate,
+                    allScenesForContext = scenesToTranslate,
                     sourceLanguage = latestState.sourceAudioLanguage,
                     parallelWorkers = latestState.parallelWorkers,
                     onBatchCompleted = { batchScripts, batchPct ->
@@ -1450,21 +1781,52 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 )
 
-                translateResult.onSuccess { translatedParts ->
-                    val updatedScenes = mergeBurmeseTranslationReplacingOriginal(
-                        existingScenes = _uiState.value.scenes,
-                        translatedParts = translatedParts,
-                        fallbackByIndex = true
-                    )
+                val updatedScenes = mergeBurmeseTranslationReplacingOriginal(
+                    existingScenes = _uiState.value.scenes,
+                    translatedParts = translateOutcome.scripts,
+                    fallbackByIndex = false
+                )
+                val burmeseCount = updatedScenes.count { it.burmeseText.isNotBlank() }
+                val stillMissing = updatedScenes.filter { it.burmeseText.isBlank() }
+
+                if (burmeseCount == 0 && translateOutcome.failedPartIds.isNotEmpty()) {
+                    val errMsg = translateOutcome.errorMessage ?: "Burmese voiceover conversion timed out or failed."
+                    Log.e(TAG, "Step 3 Burmese conversion error: $errMsg")
                     segmentRepo.updateBatchStatus(
                         projectKey = projectKey,
-                        partNumbers = updatedScenes.map { it.id },
-                        status = SegmentProcessingStatus.TRANSLATING,
-                        progressPercent = 100,
-                        stageMessage = "Burmese voiceover script ready"
+                        partNumbers = scenesToTranslate.map { it.id },
+                        status = SegmentProcessingStatus.FAILED,
+                        progressPercent = 0,
+                        stageMessage = errMsg
                     )
+                    _uiState.update {
+                        it.copy(
+                            scenes = updatedScenes,
+                            audioTranslateState = AudioTranslateUiState.Error(errMsg)
+                        )
+                    }
+                } else {
+                    val readyNums = updatedScenes.filter { it.burmeseText.isNotBlank() }.map { it.id }
+                    val missingNums = stillMissing.map { it.id }
+                    if (readyNums.isNotEmpty()) {
+                        segmentRepo.updateBatchStatus(
+                            projectKey = projectKey,
+                            partNumbers = readyNums,
+                            status = SegmentProcessingStatus.TRANSLATING,
+                            progressPercent = 100,
+                            stageMessage = "Burmese voiceover script ready"
+                        )
+                    }
+                    if (missingNums.isNotEmpty()) {
+                        segmentRepo.updateBatchStatus(
+                            projectKey = projectKey,
+                            partNumbers = missingNums,
+                            status = SegmentProcessingStatus.FAILED,
+                            progressPercent = 0,
+                            stageMessage = translateOutcome.errorMessage ?: "Timed out — tap Retry Missing"
+                        )
+                    }
 
-                    val burmeseCount = updatedScenes.count { it.burmeseText.isNotBlank() }
                     _uiState.update {
                         it.copy(
                             scenes = updatedScenes,
@@ -1475,21 +1837,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         )
                     }
-                    emitToast("Converted $burmeseCount/${updatedScenes.size} parts into Burmese voiceover!")
-                }.onFailure { err ->
-                    Log.e(TAG, "Step 3 Burmese conversion error", err)
-                    val errMsg = err.localizedMessage ?: "Burmese voiceover conversion failed."
-                    segmentRepo.updateBatchStatus(
-                        projectKey = projectKey,
-                        partNumbers = scenesToTranslate.map { it.id },
-                        status = SegmentProcessingStatus.FAILED,
-                        progressPercent = 0,
-                        stageMessage = errMsg
-                    )
-                    _uiState.update {
-                        it.copy(
-                            audioTranslateState = AudioTranslateUiState.Error(errMsg)
-                        )
+                    if (missingNums.isEmpty()) {
+                        emitToast("Converted all $burmeseCount/${updatedScenes.size} parts into Burmese voiceover!")
+                    } else {
+                        emitToast("Converted $burmeseCount/${updatedScenes.size} parts; tap Retry Missing Burmese Text for ${missingNums.size} remaining.")
                     }
                 }
             } catch (e: CancellationException) {
@@ -1499,6 +1850,152 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(audioTranslateState = AudioTranslateUiState.Error(e.localizedMessage ?: "Unexpected Step 3 error"))
                 }
+            }
+        }
+    }
+
+    fun retryMissingBurmeseTranslationInStep3() {
+        val state = _uiState.value
+        if (state.isActiveJobRunning) {
+            emitToast(activeJobBlockedMessage(state.language))
+            return
+        }
+        val sourceUri = state.selectedVideoUri ?: run {
+            emitToast("Select a movie video in Step (1) first")
+            return
+        }
+        if (state.maxUnlockedStep < 3) {
+            emitToast(stepLockMessage(3, state.language))
+            return
+        }
+        val missingScenes = state.scenes.filter { it.burmeseText.isBlank() }
+        if (missingScenes.isEmpty()) {
+            emitToast("All parts already have Burmese voiceover text")
+            return
+        }
+
+        activeRenderJob?.cancel()
+        voiceoverManager.stop()
+
+        activeRenderJob = viewModelScope.launch {
+            val projectKey = sourceUri.toString()
+            _currentProjectKey.value = projectKey
+            try {
+                updateStateAndClampStep {
+                    invalidateDubbingAndRender(
+                        it.copy(
+                            audioTranslateState = AudioTranslateUiState.Processing(
+                                progressPercent = 8,
+                                statusText = "Retrying Burmese translation for ${missingScenes.size} missing part(s)..."
+                            )
+                        )
+                    )
+                }
+
+                val outcome = aiRepo.translatePartsToBurmeseVoiceoverResilient(
+                    videoTitle = state.videoName,
+                    scenes = missingScenes,
+                    allScenesForContext = state.scenes,
+                    sourceLanguage = state.sourceAudioLanguage,
+                    parallelWorkers = state.parallelWorkers,
+                    onBatchCompleted = { batchScripts, batchPct ->
+                        val scaled = (10 + (batchPct * 0.89f)).toInt().coerceIn(10, 99)
+                        _uiState.update { current ->
+                            val updatedScenes = mergeBurmeseTranslationReplacingOriginal(
+                                existingScenes = current.scenes,
+                                translatedParts = batchScripts,
+                                fallbackByIndex = false
+                            )
+                            current.copy(
+                                scenes = updatedScenes,
+                                audioTranslateState = if (current.audioTranslateState is AudioTranslateUiState.Processing) {
+                                    AudioTranslateUiState.Processing(
+                                        progressPercent = scaled,
+                                        statusText = "Retrying missing Burmese scripts ($batchPct%)..."
+                                    )
+                                } else {
+                                    current.audioTranslateState
+                                }
+                            )
+                        }
+                        viewModelScope.launch {
+                            segmentRepo.updateBatchStatus(
+                                projectKey = projectKey,
+                                partNumbers = batchScripts.map { it.partNumber },
+                                status = SegmentProcessingStatus.TRANSLATING,
+                                progressPercent = 100,
+                                stageMessage = "Burmese voiceover script ready"
+                            )
+                        }
+                    }
+                )
+
+                val finalScenes = mergeBurmeseTranslationReplacingOriginal(
+                    existingScenes = _uiState.value.scenes,
+                    translatedParts = outcome.scripts,
+                    fallbackByIndex = false
+                )
+                val burmeseCount = finalScenes.count { it.burmeseText.isNotBlank() }
+                val stillMissing = finalScenes.filter { it.burmeseText.isBlank() }
+
+                if (burmeseCount == 0) {
+                    val errMsg = outcome.errorMessage ?: "Retry failed. Check network or Gemini API Key."
+                    segmentRepo.updateBatchStatus(
+                        projectKey = projectKey,
+                        partNumbers = missingScenes.map { it.id },
+                        status = SegmentProcessingStatus.FAILED,
+                        progressPercent = 0,
+                        stageMessage = errMsg
+                    )
+                    _uiState.update {
+                        it.copy(
+                            scenes = finalScenes,
+                            audioTranslateState = AudioTranslateUiState.Error(errMsg)
+                        )
+                    }
+                    emitToast(errMsg)
+                } else {
+                    if (outcome.scripts.isNotEmpty()) {
+                        segmentRepo.updateBatchStatus(
+                            projectKey = projectKey,
+                            partNumbers = outcome.scripts.map { it.partNumber },
+                            status = SegmentProcessingStatus.TRANSLATING,
+                            progressPercent = 100,
+                            stageMessage = "Burmese voiceover script ready"
+                        )
+                    }
+                    if (stillMissing.isNotEmpty()) {
+                        segmentRepo.updateBatchStatus(
+                            projectKey = projectKey,
+                            partNumbers = stillMissing.map { it.id },
+                            status = SegmentProcessingStatus.FAILED,
+                            progressPercent = 0,
+                            stageMessage = outcome.errorMessage ?: "Timed out — tap Retry Missing"
+                        )
+                    }
+                    _uiState.update {
+                        it.copy(
+                            scenes = finalScenes,
+                            step3ScriptConfirmed = true,
+                            audioTranslateState = AudioTranslateUiState.Completed(
+                                partsCount = finalScenes.size,
+                                extractedCount = finalScenes.count { p -> !p.extractedAudioPath.isNullOrBlank() }
+                            )
+                        )
+                    }
+                    if (stillMissing.isEmpty()) {
+                        emitToast("All ${finalScenes.size} parts now have Burmese voiceover text!")
+                    } else {
+                        emitToast("Recovered ${outcome.scripts.size} part(s); ${stillMissing.size} still missing.")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Retry missing Step 3 Burmese error", e)
+                val msg = e.localizedMessage ?: "Retry failed"
+                _uiState.update { it.copy(audioTranslateState = AudioTranslateUiState.Error(msg)) }
+                emitToast(msg)
             }
         }
     }
@@ -1775,7 +2272,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     fileName = outFileName,
                     fileSizeMb = mb,
                     videoSpeed = syncPlan.speedFactor,
-                    isAutoSpeedSynced = syncPlan.isAutoSynced
+                    isAutoSpeedSynced = syncPlan.isAutoSynced,
+                    usedGeminiTts = synthRes?.usedGeminiAi ?: true
                 )
 
                 val updatedDubbed = (_uiState.value.dubbedParts.filterNot { it.partNumber == partId } + newPart)
@@ -1821,8 +2319,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // STEP 4: Dub Burmese voiceover onto all 20s parts for preview & saving
-    fun runStep4DubAllParts() {
+    // STEP 4: Dub Burmese voiceover onto all 20s parts (or resume unfinished parts only) for preview & saving
+    fun runStep4DubAllParts(resumeMissingOnly: Boolean = false) {
         val state = _uiState.value
         if (state.isActiveJobRunning) {
             emitToast(activeJobBlockedMessage(state.language))
@@ -1845,10 +2343,24 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         activeRenderJob = viewModelScope.launch {
             try {
                 updateStateAndClampStep {
-                    invalidateDubbingAndRender(it).copy(
+                    val base = if (resumeMissingOnly) {
+                        it.copy(
+                            renderState = RenderUiState.Idle,
+                            activeStep5PreviewPartNum = null,
+                            showRenderCompletedModal = false,
+                            lastSavedMoviesUri = ""
+                        )
+                    } else {
+                        invalidateDubbingAndRender(it)
+                    }
+                    base.copy(
                         dubbingState = DubbingUiState.Dubbing(
                             progressPercent = 2,
-                            statusText = "Preparing Burmese voiceover dubbing..."
+                            statusText = if (resumeMissingOnly) {
+                                "Checking unfinished parts to resume dubbing..."
+                            } else {
+                                "Preparing Burmese voiceover dubbing..."
+                            }
                         )
                     )
                 }
@@ -1870,7 +2382,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val dubbed = dubAllPartsSuspend(
                     sourceUri = sourceUri,
                     scenes = scenesToDub,
-                    progressMode = DubProgressMode.STEP4
+                    progressMode = DubProgressMode.STEP4,
+                    preserveExistingDubbed = resumeMissingOnly
                 ) ?: return@launch
 
                 dubbed.firstOrNull()?.let { firstPart ->
@@ -1885,7 +2398,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         dubbingState = DubbingUiState.Completed(dubbed.size)
                     )
                 }
-                emitToast("Dubbed all ${dubbed.size} × 20s parts! Preview or save in Step 4.")
+                emitToast(
+                    if (resumeMissingOnly) {
+                        "Completed remaining parts — ${dubbed.size} dubbed parts ready!"
+                    } else {
+                        "Dubbed all ${dubbed.size} × 20s parts! Preview or save in Step 4."
+                    }
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2014,7 +2533,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     val freshDubbed = dubAllPartsSuspend(
                         sourceUri = sourceUri,
                         scenes = scenesToRender,
-                        progressMode = DubProgressMode.STEP5
+                        progressMode = DubProgressMode.STEP5,
+                        preserveExistingDubbed = currentDubbed.isNotEmpty()
                     ) ?: return@launch
                     _uiState.update {
                         it.copy(
@@ -2166,23 +2686,38 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun dubAllPartsSuspend(
         sourceUri: Uri,
         scenes: List<ScenePart>,
-        progressMode: DubProgressMode
+        progressMode: DubProgressMode,
+        preserveExistingDubbed: Boolean = false
     ): List<RenderedMp4Part>? {
         val state = _uiState.value
         val baseName = state.videoName.substringBeforeLast('.').ifBlank { "HMA_Movie_Recap" }
-        val totalParts = scenes.size.coerceAtLeast(1)
-        val dubbedList = mutableListOf<RenderedMp4Part>()
+        val (keptDubbedParts, pendingScenes) = if (preserveExistingDubbed) {
+            filterUnfinishedDubScenes(scenes, state.dubbedParts)
+        } else {
+            emptyList<RenderedMp4Part>() to scenes
+        }
+        val preservedPaths = keptDubbedParts.map { it.filePath }.toSet()
+        val dubbedMap = keptDubbedParts.associateBy { it.partNumber }.toMutableMap()
+
+        if (pendingScenes.isEmpty() && dubbedMap.size == scenes.size) {
+            return dubbedMap.values.sortedBy { it.partNumber }
+        }
+
+        val totalParts = pendingScenes.size.coerceAtLeast(1)
         val timestamp = System.currentTimeMillis()
         val exportsDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
         exportsDir.listFiles()?.forEach { old ->
-            if (old.isFile && (old.name.endsWith(".wav") || old.name.contains("_Dubbed_") || old.name.startsWith("concat_stage"))) {
+            if (old.isFile &&
+                old.absolutePath !in preservedPaths &&
+                (old.name.endsWith(".wav") || old.name.contains("_Dubbed_") || old.name.startsWith("concat_stage"))
+            ) {
                 old.delete()
             }
         }
 
         // Ensure original audio clips exist if Auto-Ducking / Original BGM bed is enabled
-        val workingScenes = if (state.audioMixSettings.originalBgmPercent > 0 &&
-            scenes.any { it.extractedAudioPath.isNullOrBlank() || !File(it.extractedAudioPath).exists() }
+        val workingPendingScenes = if (state.audioMixSettings.originalBgmPercent > 0 &&
+            pendingScenes.any { it.extractedAudioPath.isNullOrBlank() || !File(it.extractedAudioPath).exists() }
         ) {
             if (progressMode == DubProgressMode.STEP5) {
                 _uiState.update {
@@ -2194,24 +2729,25 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
             val bgmDir = File(appContext.cacheDir, "extracted_audio")
-            SegmentAudioPrepService.ensureAudioForPerPartDubbing(
+            val preppedAll = SegmentAudioPrepService.ensureAudioForPerPartDubbing(
                 context = appContext,
                 sourceUri = sourceUri,
                 scenes = scenes,
                 outputDir = bgmDir
-            ).also { updated ->
-                _uiState.update { it.copy(scenes = updated) }
-            }
+            )
+            _uiState.update { it.copy(scenes = preppedAll) }
+            val byId = preppedAll.associateBy { it.id }
+            pendingScenes.map { p -> byId[p.id] ?: p }
         } else {
-            scenes
+            pendingScenes
         }
 
         val projectKey = sourceUri.toString()
         _currentProjectKey.value = projectKey
         var notifiedFallback = false
         var lastDubProgressPct = -1
-        for ((index, part) in workingScenes.withIndex()) {
-            val partNum = index + 1
+        for ((index, part) in workingPendingScenes.withIndex()) {
+            val partNum = part.id
             val script = part.burmeseText.ifBlank { part.originalText }.trim()
             val segments = part.sourceSegments.ifEmpty {
                 listOf(TimeRangeMs(part.startSec * 1000L, part.endSec * 1000L))
@@ -2233,7 +2769,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         renderState = RenderUiState.Rendering(
                             progressPercent = pct,
-                            statusText = "Synthesizing & mastering Burmese audio for Part $partNum/$totalParts..."
+                            statusText = "Synthesizing & mastering Burmese audio for Part #$partNum (${index + 1}/$totalParts)..."
                         )
                     )
                 }
@@ -2243,7 +2779,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         dubbingState = DubbingUiState.Dubbing(
                             progressPercent = pct,
-                            statusText = "Synthesizing & mastering Burmese audio for Part $partNum/$totalParts..."
+                            statusText = "Synthesizing & mastering Burmese audio for Part #$partNum (${index + 1}/$totalParts)..."
                         )
                     )
                 }
@@ -2348,7 +2884,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                     perPartRenderPercent = current.perPartRenderPercent + (partNum to partPct),
                                     renderState = RenderUiState.Rendering(
                                         progressPercent = overall,
-                                        statusText = "Rendering Chunk $partNum/$totalParts ($partPct%)..."
+                                        statusText = "Rendering Part #$partNum ($partPct%)..."
                                     )
                                 )
                             } else {
@@ -2363,7 +2899,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                     perPartRenderPercent = current.perPartRenderPercent + (partNum to partPct),
                                     dubbingState = DubbingUiState.Dubbing(
                                         progressPercent = overall,
-                                        statusText = "Syncing Video (${"%.2f".format(syncPlan.speedFactor)}x) Part $partNum/$totalParts..."
+                                        statusText = "Syncing Video (${"%.2f".format(syncPlan.speedFactor)}x) Part #$partNum (${index + 1}/$totalParts)..."
                                     )
                                 )
                             } else {
@@ -2377,7 +2913,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             val file = renderResult.getOrElse { err ->
                 rawWavTarget.delete()
                 masteredWavTarget.delete()
-                val msg = err.localizedMessage ?: "Failed dubbing Part $partNum"
+                val msg = err.localizedMessage ?: "Failed dubbing Part #$partNum"
                 segmentRepo.updateSegmentStatus(
                     projectKey = projectKey,
                     partNumber = partNum,
@@ -2390,7 +2926,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     _uiState.update { it.copy(dubbingState = DubbingUiState.Error(msg)) }
                 }
-                emitToast("Dubbing failed on Part $partNum: $msg")
+                emitToast("Dubbing stopped on Part #$partNum ($msg). Tap Resume Missing Parts to continue.")
                 return null
             }
 
@@ -2418,17 +2954,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 fileName = outFileName,
                 fileSizeMb = mb,
                 videoSpeed = syncPlan.speedFactor,
-                isAutoSpeedSynced = syncPlan.isAutoSynced
+                isAutoSpeedSynced = syncPlan.isAutoSynced,
+                usedGeminiTts = synthRes?.usedGeminiAi ?: true
             )
-            dubbedList.add(renderedPart)
+            dubbedMap[partNum] = renderedPart
             _uiState.update { current ->
                 current.copy(
-                    dubbedParts = dubbedList.toList(),
+                    dubbedParts = dubbedMap.values.sortedBy { it.partNumber },
                     perPartRenderPercent = current.perPartRenderPercent + (partNum to 100)
                 )
             }
         }
-        return dubbedList
+        return dubbedMap.values.sortedBy { it.partNumber }
     }
 
     fun shareCombinedMp4(onShareUri: (Uri, String) -> Unit) {
@@ -2576,6 +3113,29 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     companion object {
+        fun filterUnfinishedDubScenes(
+            scenes: List<ScenePart>,
+            existingDubbedParts: List<RenderedMp4Part>,
+            fileExists: (String) -> Boolean = { path -> File(path).exists() }
+        ): Pair<List<RenderedMp4Part>, List<ScenePart>> {
+            val validByPartNum = existingDubbedParts
+                .filter { it.filePath.isNotBlank() && fileExists(it.filePath) }
+                .associateBy { it.partNumber }
+            val kept = mutableListOf<RenderedMp4Part>()
+            val pending = mutableListOf<ScenePart>()
+            scenes.forEach { part ->
+                val existing = validByPartNum[part.id]
+                val manualSpeedMismatch = part.manualVideoSpeed != null && existing != null &&
+                    kotlin.math.abs(part.manualVideoSpeed - existing.videoSpeed) >= 0.02f
+                if (existing != null && !manualSpeedMismatch) {
+                    kept.add(existing)
+                } else {
+                    pending.add(part)
+                }
+            }
+            return kept.sortedBy { it.partNumber } to pending
+        }
+
         fun buildTranslationPromptPayload(
             scenes: List<ScenePart>,
             sourceLanguage: SourceAudioLanguage = SourceAudioLanguage.AUTO

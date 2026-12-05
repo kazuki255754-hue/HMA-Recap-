@@ -27,11 +27,13 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -59,6 +61,7 @@ import com.example.ui.theme.StudioCard
 import com.example.ui.theme.StudioCyan
 import com.example.ui.theme.StudioCyanLight
 import com.example.ui.theme.StudioEmerald
+import com.example.ui.theme.StudioGold
 import com.example.ui.theme.StudioPurple
 import com.example.ui.theme.StudioRose
 import com.example.ui.theme.StudioTextMuted
@@ -74,6 +77,7 @@ fun StudioStep3Screen(
     onSelectSourceLanguage: (SourceAudioLanguage) -> Unit,
     onSelectParallelWorkers: (Int) -> Unit,
     onExtractAndTranslate: () -> Unit,
+    onRetryMissingBurmese: () -> Unit,
     onCancelJob: () -> Unit,
     onCopyAll: () -> Unit,
     onOpenPasteAll: () -> Unit,
@@ -308,13 +312,17 @@ fun StudioStep3Screen(
 
             is AudioTranslateUiState.Completed -> {
                 Spacer(modifier = Modifier.height(10.dp))
+                val burmeseCount = state.scenes.count { it.burmeseText.isNotBlank() }
+                val missingCount = state.scenes.size - burmeseCount
                 Surface(
                     color = StudioBgDeep,
                     shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, StudioEmerald.copy(alpha = 0.35f)),
+                    border = BorderStroke(
+                        1.dp,
+                        if (missingCount == 0) StudioEmerald.copy(alpha = 0.35f) else StudioGold.copy(alpha = 0.45f)
+                    ),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    val burmeseCount = state.scenes.count { it.burmeseText.isNotBlank() }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -323,10 +331,18 @@ fun StudioStep3Screen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Burmese Voiceover Ready ($burmeseCount/${status.partsCount})",
+                            text = if (missingCount == 0) {
+                                "Burmese Voiceover Ready ($burmeseCount/${status.partsCount})"
+                            } else {
+                                "Partial Burmese Ready ($burmeseCount/${status.partsCount}) • $missingCount left"
+                            },
                             style = MaterialTheme.typography.labelMedium,
-                            color = StudioEmerald
+                            color = if (missingCount == 0) StudioEmerald else StudioGold,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = "${status.extractedCount} WAVs",
                             fontSize = 11.sp,
@@ -355,6 +371,44 @@ fun StudioStep3Screen(
             }
 
             AudioTranslateUiState.Idle -> Unit
+        }
+
+        val convertedBurmeseCount = state.scenes.count { it.burmeseText.isNotBlank() }
+        val missingBurmeseCount = state.scenes.size - convertedBurmeseCount
+        val showRetryMissingBanner = hasVideo &&
+            !isProcessing &&
+            !state.isActiveJobRunning &&
+            state.scenes.isNotEmpty() &&
+            missingBurmeseCount > 0 &&
+            (convertedBurmeseCount > 0 ||
+                state.audioTranslateState is AudioTranslateUiState.Error ||
+                state.audioTranslateState is AudioTranslateUiState.Completed)
+        if (showRetryMissingBanner) {
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = onRetryMissingBurmese,
+                border = BorderStroke(1.dp, StudioGold.copy(alpha = 0.65f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = StudioGold.copy(alpha = 0.12f),
+                    contentColor = StudioGold
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("step3_retry_missing_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Refresh,
+                    contentDescription = "Retry Missing Burmese Text",
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Retry Missing Burmese Text ($missingBurmeseCount remaining)",
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
         }
 
         // 2-Column Compact Part Cards Grid (with Copy, Orig Audio Play, Re-Transcribe, & Edit -> Modal)

@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Context
+import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.util.UnstableApi
@@ -11,6 +12,7 @@ import com.example.media.SilenceDetectionAudioProcessor
 import com.example.media.VideoStudioEngine
 import com.example.media.splitRangesInto20sChunks
 import com.example.model.AppLanguage
+import com.example.model.RenderedMp4Part
 import com.example.model.ScenePart
 import com.example.model.SourceAudioLanguage
 import com.example.model.StudioStrings
@@ -247,6 +249,52 @@ class ExampleRobolectricTest {
       "Male fallback pitch ($maxMaleFallbackPitch) should be noticeably lower than female ($minFemaleFallbackPitch)",
       maxMaleFallbackPitch <= 0.78f && minFemaleFallbackPitch >= 1.05f
     )
+  }
+
+  @Test
+  fun `filterUnfinishedDubScenes keeps valid finished parts and queues missing or speed-changed parts`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val p1File = File(context.cacheDir, "resume_test_p1.mp4").apply { writeBytes(ByteArray(32)) }
+    val p2File = File(context.cacheDir, "resume_test_p2.mp4").apply { writeBytes(ByteArray(32)) }
+    try {
+      val scenes = listOf(
+        ScenePart(id = 1, startSec = 0L, endSec = 20L, burmeseText = "Part 1"),
+        ScenePart(id = 2, startSec = 20L, endSec = 40L, burmeseText = "Part 2", manualVideoSpeed = 1.35f),
+        ScenePart(id = 3, startSec = 40L, endSec = 60L, burmeseText = "Part 3")
+      )
+      val existing = listOf(
+        RenderedMp4Part(
+          partNumber = 1,
+          durationSec = 20L,
+          timeRangeLabel = "00:00-00:20",
+          narrationText = "Part 1",
+          outputUri = Uri.fromFile(p1File),
+          filePath = p1File.absolutePath,
+          fileName = p1File.name,
+          fileSizeMb = "1.20 MB",
+          videoSpeed = 1.0f,
+          usedGeminiTts = true
+        ),
+        RenderedMp4Part(
+          partNumber = 2,
+          durationSec = 20L,
+          timeRangeLabel = "00:20-00:40",
+          narrationText = "Part 2",
+          outputUri = Uri.fromFile(p2File),
+          filePath = p2File.absolutePath,
+          fileName = p2File.name,
+          fileSizeMb = "1.10 MB",
+          videoSpeed = 1.0f,
+          usedGeminiTts = true
+        )
+      )
+      val (kept, pending) = StudioViewModel.filterUnfinishedDubScenes(scenes, existing)
+      assertEquals(listOf(1), kept.map { it.partNumber })
+      assertEquals(listOf(2, 3), pending.map { it.id })
+    } finally {
+      p1File.delete()
+      p2File.delete()
+    }
   }
 
   private fun writeTestWav16kMono(file: File, sampleCount: Int, amplitude: Short) {

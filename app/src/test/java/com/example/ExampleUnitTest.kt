@@ -364,12 +364,23 @@ class ExampleUnitTest {
     assertEquals("LOW", RecapAiRepository.thinkingLevelNameForModel("gemini-4-hydrogen"))
     assertEquals("MINIMAL", RecapAiRepository.thinkingLevelNameForModel("gemini-3.5-flash-lite"))
     assertEquals(60_000L, RecapAiRepository.PRIMARY_TIMEOUT_MS + RecapAiRepository.FALLBACK_TIMEOUT_MS)
+    assertEquals(2, RecapAiRepository.AUDIO_BATCH_MAX_ITEMS)
+    assertEquals(5, RecapAiRepository.TRANSLATION_BATCH_MAX_ITEMS)
     assertEquals(8192, RecapAiRepository.STRUCTURED_MAX_OUTPUT_TOKENS)
 
-    // Transient overload/rate-limit/deprecated errors SHOULD trigger failover
+    // Batch 2+ partNumber normalization maps re-indexed 1..5 back to 6..10 while keeping valid IDs
+    val batch2Ids = setOf(6, 7, 8, 9, 10)
+    assertEquals(6, RecapAiRepository.resolveBatchPartNumber(rawPartNum = 1, validBatchPartIds = batch2Ids, positionalPartId = 6))
+    assertEquals(9, RecapAiRepository.resolveBatchPartNumber(rawPartNum = 9, validBatchPartIds = batch2Ids, positionalPartId = 9))
+    assertEquals(10, RecapAiRepository.resolveBatchPartNumber(rawPartNum = 5, validBatchPartIds = batch2Ids, positionalPartId = 10))
+
+    // Transient overload/rate-limit/timeout/deprecated errors SHOULD trigger failover
+    assertTrue(RecapAiRepository.isTransientBusyError(408, "Request timeout"))
     assertTrue(RecapAiRepository.isTransientBusyError(429, "Too many requests"))
     assertTrue(RecapAiRepository.isTransientBusyError(503, "This model is currently experiencing high demand"))
     assertTrue(RecapAiRepository.isTransientBusyError(-1, "RESOURCE_EXHAUSTED"))
+    assertTrue(RecapAiRepository.isTransientBusyError(-1, "Read timed out"))
+    assertTrue(RecapAiRepository.isTransientBusyError(-1, "Connection reset by peer"))
     assertTrue(RecapAiRepository.isModelUnavailableOrBusyError(404, "Model not found"))
     assertTrue(RecapAiRepository.isModelUnavailableOrBusyError(-1, "no longer available to new users"))
 
@@ -618,5 +629,16 @@ class ExampleUnitTest {
       assertTrue("Scaled BGM RMS ($rms) should preserve energy", rms > 0.18)
       assertTrue("Scaled BGM peak ($maxAbs) must stay below 0.8", maxAbs <= 0.8f)
     }
+  }
+
+  @Test
+  fun step4GeminiTtsTimeoutFailoverHandlesSocketTimeoutAndAuthErrorsCorrectly() {
+    assertTrue(VoiceoverManager.TTS_REST_ENVELOPE_TIMEOUT_MS >= 120_000L)
+    assertTrue(VoiceoverManager.isTransientTtsBusyError(408, "Request timeout"))
+    assertTrue(VoiceoverManager.isTransientTtsBusyError(-1, "Read timed out"))
+    assertTrue(VoiceoverManager.isTransientTtsBusyError(-1, "Connection reset by peer"))
+    assertTrue(VoiceoverManager.isTtsModelUnavailableOrBusyError(404, "Model not found"))
+    assertFalse(VoiceoverManager.isTransientTtsBusyError(401, "API key not valid"))
+    assertFalse(VoiceoverManager.isTtsModelUnavailableOrBusyError(403, "App Check error"))
   }
 }

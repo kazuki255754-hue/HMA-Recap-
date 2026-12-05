@@ -179,7 +179,8 @@ data class RenderedMp4Part(
     val fileName: String,
     val fileSizeMb: String,
     val videoSpeed: Float = 1.0f,
-    val isAutoSpeedSynced: Boolean = false
+    val isAutoSpeedSynced: Boolean = false,
+    val usedGeminiTts: Boolean = true
 )
 
 sealed interface RenderUiState {

@@ -49,6 +49,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -71,8 +72,10 @@ import com.example.ui.theme.StudioCard
 import com.example.ui.theme.StudioCyan
 import com.example.ui.theme.StudioCyanLight
 import com.example.ui.theme.StudioEmerald
+import com.example.ui.theme.StudioGold
 import com.example.ui.theme.StudioPurple
 import com.example.ui.theme.StudioRose
+import com.example.ui.theme.StudioTextMuted
 import com.example.ui.theme.StudioTextSecondary
 import com.example.ui.viewmodel.StudioUiState
 
@@ -87,6 +90,8 @@ fun StudioStep2Screen(
     onSelectSourceLanguage: (SourceAudioLanguage) -> Unit,
     onSelectParallelWorkers: (Int) -> Unit,
     onRunStep2CutAndNarrate: () -> Unit,
+    onRetryMissingParts: () -> Unit,
+    onRetrySinglePart: (ScenePart) -> Unit,
     onPreviewSplitPart: (ScenePart) -> Unit,
     onScrubSplitPreview: (Float) -> Unit,
     onCancelJob: () -> Unit,
@@ -439,6 +444,8 @@ fun StudioStep2Screen(
             Spacer(modifier = Modifier.height(12.dp))
             val splitReadyCount = state.scenes.count { !it.splitVideoPath.isNullOrBlank() }
             val wavReadyCount = state.scenes.count { !it.extractedAudioPath.isNullOrBlank() }
+            val textReadyCount = state.scenes.count { it.originalText.isNotBlank() || it.burmeseText.isNotBlank() }
+            val missingTextCount = (state.scenes.size - textReadyCount).coerceAtLeast(0)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -459,7 +466,7 @@ fun StudioStep2Screen(
                 ) {
                     Text(
                         text = when {
-                            wavReadyCount > 0 -> "$splitReadyCount/${state.scenes.size} MP4 • $wavReadyCount WAV"
+                            wavReadyCount > 0 -> "$splitReadyCount/${state.scenes.size} MP4 • $textReadyCount Text"
                             splitReadyCount > 0 -> "$splitReadyCount/${state.scenes.size} Split MP4"
                             else -> "${state.scenes.size} Parts"
                         },
@@ -467,6 +474,36 @@ fun StudioStep2Screen(
                         fontWeight = FontWeight.Bold,
                         color = if (splitReadyCount > 0) StudioEmerald else StudioCyanLight,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
+            }
+            if (hasVideo && splitReadyCount > 0 && missingTextCount > 0 && !state.isActiveJobRunning) {
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onRetryMissingParts,
+                    border = BorderStroke(1.dp, StudioGold.copy(alpha = 0.55f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = StudioGold.copy(alpha = 0.12f),
+                        contentColor = Color(0xFFFDE68A)
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("step2_retry_missing_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = null,
+                        tint = StudioGold,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Retry Missing Original Text ($missingTextCount)",
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -551,6 +588,7 @@ fun StudioStep2Screen(
                                     }
 
                                     val snippet = part.originalText.ifBlank { part.burmeseText }
+                                    val isRetryingThisPart = state.retranscribingPartId == part.id
                                     if (snippet.isNotBlank()) {
                                         Text(
                                             text = snippet,
@@ -559,39 +597,91 @@ fun StudioStep2Screen(
                                             maxLines = 3,
                                             overflow = TextOverflow.Ellipsis
                                         )
-                                    }
-
-                                    OutlinedButton(
-                                        onClick = { onPreviewSplitPart(part) },
-                                        enabled = hasVideo,
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (isSelectedSplit) StudioCyanLight else StudioCyan.copy(alpha = 0.45f)
-                                        ),
-                                        colors = ButtonDefaults.outlinedButtonColors(
-                                            containerColor = if (isSelectedSplit) StudioCyan.copy(alpha = 0.18f) else Color.Transparent
-                                        ),
-                                        shape = RoundedCornerShape(10.dp),
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = 48.dp)
-                                            .testTag("preview_split_part_${part.id}")
-                                    ) {
-                                        Icon(
-                                            imageVector = if (isSelectedSplit && isSplitPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                            contentDescription = null,
-                                            tint = StudioCyanLight,
-                                            modifier = Modifier.size(15.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
+                                    } else if (isSplitReady || hasAudio) {
                                         Text(
-                                            text = if (isSelectedSplit && isSplitPlaying) "Playing" else "Preview Clip",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = StudioCyanLight,
+                                            text = if (isRetryingThisPart) "Extracting text..." else "No original text yet",
+                                            fontSize = 11.sp,
+                                            color = if (isRetryingThisPart) StudioCyanLight else StudioTextMuted,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = { onPreviewSplitPart(part) },
+                                            enabled = hasVideo,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (isSelectedSplit) StudioCyanLight else StudioCyan.copy(alpha = 0.45f)
+                                            ),
+                                            colors = ButtonDefaults.outlinedButtonColors(
+                                                containerColor = if (isSelectedSplit) StudioCyan.copy(alpha = 0.18f) else Color.Transparent
+                                            ),
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .testTag("preview_split_part_${part.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isSelectedSplit && isSplitPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                                contentDescription = null,
+                                                tint = StudioCyanLight,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = if (isSelectedSplit && isSplitPlaying) "Playing" else "Preview",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = StudioCyanLight,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Surface(
+                                            onClick = { if (hasVideo && !state.isActiveJobRunning) onRetrySinglePart(part) },
+                                            enabled = hasVideo && !state.isActiveJobRunning,
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (snippet.isBlank() && (isSplitReady || hasAudio)) {
+                                                StudioGold.copy(alpha = 0.14f)
+                                            } else {
+                                                StudioBgDeep
+                                            },
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (snippet.isBlank() && (isSplitReady || hasAudio)) {
+                                                    StudioGold.copy(alpha = 0.50f)
+                                                } else {
+                                                    StudioBorder
+                                                }
+                                            ),
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .testTag("step2_retry_part_${part.id}")
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                if (isRetryingThisPart) {
+                                                    CircularProgressIndicator(
+                                                        color = StudioCyanLight,
+                                                        strokeWidth = 2.dp,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                } else {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Refresh,
+                                                        contentDescription = "Retry Part #${part.id} Text",
+                                                        tint = if (snippet.isBlank() && (isSplitReady || hasAudio)) StudioGold else StudioCyanLight,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }

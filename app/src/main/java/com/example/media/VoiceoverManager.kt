@@ -32,6 +32,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -45,7 +47,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InterruptedIOException
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -366,7 +370,7 @@ class VoiceoverManager(context: Context) {
             }
 
             val (audioBytes, mime) = if (activeKey.isNotEmpty()) {
-                withTimeout(75_000L) {
+                withTimeout(TTS_REST_ENVELOPE_TIMEOUT_MS) {
                     synthesizeViaGeminiRestTts(
                         apiKey = activeKey,
                         prompt = prompt,
@@ -377,11 +381,15 @@ class VoiceoverManager(context: Context) {
                 if (ensureFirebaseInitialized(appContext) == null) {
                     return@withContext null to "FirebaseApp is not initialized"
                 }
-                val firebaseTtsModels = listOf("gemini-3.1-flash-tts-preview")
+                val firebaseTtsModels = listOf(
+                    "gemini-3.1-flash-tts-preview",
+                    "gemini-3.8-flash-tts",
+                    "gemini-3.8-flash-lite-tts"
+                )
                 var lastErr: Exception? = null
                 var resultPair: Pair<ByteArray, String>? = null
-                for (modelId in firebaseTtsModels) {
-                    val maxAttempts = 4
+                for ((modelIdx, modelId) in firebaseTtsModels.withIndex()) {
+                    val maxAttempts = 2
                     for (attempt in 1..maxAttempts) {
                         try {
                             val model = getGeminiTtsModel(persona.id, modelId)
@@ -401,7 +409,11 @@ class VoiceoverManager(context: Context) {
                                 delay(1200L * attempt)
                             }
                         } catch (e: TimeoutCancellationException) {
+                            currentCoroutineContext().ensureActive()
                             lastErr = e
+                            if (modelIdx < firebaseTtsModels.lastIndex) {
+                                break
+                            }
                             if (attempt < maxAttempts) {
                                 delay(1500L shl (attempt - 1))
                                 continue
@@ -411,14 +423,17 @@ class VoiceoverManager(context: Context) {
                         } catch (e: Exception) {
                             lastErr = e
                             val msg = e.message.orEmpty()
-                            if (isNonTransientClientOrAuthError(-1, msg)) {
+                            if (isNonTransientTtsClientOrAuthError(-1, msg)) {
                                 throw e
                             }
                             val isRetryable = e is RequestTimeoutException ||
                                 e is QuotaExceededException ||
                                 e is ServerException ||
-                                isModelUnavailableOrBusyError(-1, msg)
+                                e is SocketTimeoutException ||
+                                e is InterruptedIOException ||
+                                isTtsModelUnavailableOrBusyError(-1, msg)
                             if (!isRetryable) {
+                                if (modelIdx < firebaseTtsModels.lastIndex) break
                                 throw e
                             }
                             if (attempt < maxAttempts) {
@@ -493,15 +508,15 @@ class VoiceoverManager(context: Context) {
         )
         var lastError: Exception? = null
         for ((modelIndex, modelId) in modelCandidates.withIndex()) {
-            val maxAttempts = if (modelIndex == 0) 3 else 2
+            val maxAttempts = 2
             for (attempt in 1..maxAttempts) {
                 var conn: HttpURLConnection? = null
                 try {
                     val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
                     conn = (url.openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
-                        connectTimeout = 15_000
-                        readTimeout = 35_000
+                        connectTimeout = TTS_REST_CONNECT_TIMEOUT_MS
+                        readTimeout = if (modelIndex == 0) TTS_REST_PRIMARY_READ_TIMEOUT_MS else TTS_REST_FALLBACK_READ_TIMEOUT_MS
                         doOutput = true
                         setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                         setRequestProperty("x-goog-api-key", apiKey)
@@ -517,15 +532,15 @@ class VoiceoverManager(context: Context) {
                         }.getOrDefault("").ifBlank { "Gemini TTS HTTP $code" }
                         lastError = IllegalStateException(errMsg)
 
-                        if (isNonTransientClientOrAuthError(code, errMsg)) {
+                        if (isNonTransientTtsClientOrAuthError(code, errMsg)) {
                             throw lastError
                         }
-                        if (attempt < maxAttempts && isTransientBusyError(code, errMsg)) {
-                            delay(attempt * 1200L)
+                        if (attempt < maxAttempts && isTransientTtsBusyError(code, errMsg)) {
+                            delay(attempt * 1000L)
                             continue
                         }
-                        if (isModelUnavailableOrBusyError(code, errMsg) && modelIndex < modelCandidates.lastIndex) {
-                            delay(500L)
+                        if (isTtsModelUnavailableOrBusyError(code, errMsg) && modelIndex < modelCandidates.lastIndex) {
+                            delay(400L)
                             break
                         }
                         throw lastError
@@ -547,22 +562,42 @@ class VoiceoverManager(context: Context) {
                     }
                     throw IllegalStateException("Gemini TTS returned empty audio payload")
                 } catch (e: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
                     lastError = e
                     if (modelIndex < modelCandidates.lastIndex) break
                     throw e
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: SocketTimeoutException) {
+                    currentCoroutineContext().ensureActive()
+                    lastError = e
+                    Log.w(TAG, "Gemini TTS $modelId socket timed out (attempt $attempt/$maxAttempts): ${e.message}")
+                    if (modelIndex < modelCandidates.lastIndex) break
+                    if (attempt < maxAttempts) {
+                        delay(attempt * 1000L)
+                        continue
+                    }
+                    throw e
+                } catch (e: InterruptedIOException) {
+                    currentCoroutineContext().ensureActive()
+                    lastError = e
+                    if (modelIndex < modelCandidates.lastIndex) break
+                    if (attempt < maxAttempts) {
+                        delay(attempt * 1000L)
+                        continue
+                    }
+                    throw e
                 } catch (e: Exception) {
                     lastError = e
                     val msg = e.message.orEmpty()
-                    if (isNonTransientClientOrAuthError(-1, msg)) {
+                    if (isNonTransientTtsClientOrAuthError(-1, msg)) {
                         throw e
                     }
-                    if (attempt < maxAttempts && isTransientBusyError(-1, msg)) {
-                        delay(attempt * 1200L)
+                    if (attempt < maxAttempts && isTransientTtsBusyError(-1, msg)) {
+                        delay(attempt * 1000L)
                         continue
                     }
-                    if (isModelUnavailableOrBusyError(-1, msg) && modelIndex < modelCandidates.lastIndex) {
+                    if (isTtsModelUnavailableOrBusyError(-1, msg) && modelIndex < modelCandidates.lastIndex) {
                         break
                     }
                     throw e
@@ -572,43 +607,6 @@ class VoiceoverManager(context: Context) {
             }
         }
         throw lastError ?: IllegalStateException("Gemini TTS request failed")
-    }
-
-    private fun isNonTransientClientOrAuthError(code: Int, message: String): Boolean {
-        if (code == 400 || code == 401 || code == 403) return true
-        val lower = message.lowercase(Locale.US)
-        return lower.contains("app check") ||
-            Regex("\\b(?:400|401|403)\\b").containsMatchIn(lower) ||
-            lower.contains("api key not valid") ||
-            lower.contains("permission denied")
-    }
-
-    private fun isTransientBusyError(code: Int, message: String): Boolean {
-        if (isNonTransientClientOrAuthError(code, message)) return false
-        if (code == 429 || code == 500 || code == 502 || code == 503 || code == 504) return true
-        val lower = message.lowercase(Locale.US)
-        return lower.contains("high demand") ||
-            lower.contains("overloaded") ||
-            lower.contains("try again later") ||
-            lower.contains("temporarily unavailable") ||
-            lower.contains("unavailable") ||
-            lower.contains("resource exhausted") ||
-            lower.contains("resource_exhausted") ||
-            lower.contains("rate limit") ||
-            lower.contains("too many requests") ||
-            lower.contains("503") ||
-            lower.contains("429")
-    }
-
-    private fun isModelUnavailableOrBusyError(code: Int, message: String): Boolean {
-        if (isNonTransientClientOrAuthError(code, message)) return false
-        if (code == 404 || code == 410 || isTransientBusyError(code, message)) return true
-        val lower = message.lowercase(Locale.US)
-        return lower.contains("no longer available") ||
-            lower.contains("not found") ||
-            lower.contains("deprecated") ||
-            lower.contains("not supported for generatecontent") ||
-            lower.contains("unknown model")
     }
 
     private fun decodeOrWrapAudioBytesToWav(
@@ -1193,6 +1191,56 @@ class VoiceoverManager(context: Context) {
     )
 
     companion object {
+        const val TTS_REST_CONNECT_TIMEOUT_MS = 15_000
+        const val TTS_REST_PRIMARY_READ_TIMEOUT_MS = 35_000
+        const val TTS_REST_FALLBACK_READ_TIMEOUT_MS = 40_000
+        const val TTS_REST_ENVELOPE_TIMEOUT_MS = 140_000L
+
+        private val TTS_NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
+        private val TTS_TRANSIENT_HTTP_REGEX = Regex("\\b(?:408|429|500|502|503|504)\\b")
+
+        fun isNonTransientTtsClientOrAuthError(code: Int = -1, message: String): Boolean {
+            if (code == 400 || code == 401 || code == 403) return true
+            val lower = message.lowercase(Locale.US)
+            return lower.contains("app check") ||
+                TTS_NON_TRANSIENT_HTTP_REGEX.containsMatchIn(lower) ||
+                lower.contains("api key not valid") ||
+                lower.contains("permission denied") ||
+                lower.contains("invalid argument")
+        }
+
+        fun isTransientTtsBusyError(code: Int = -1, message: String): Boolean {
+            if (isNonTransientTtsClientOrAuthError(code, message)) return false
+            if (code == 408 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504) return true
+            val lower = message.lowercase(Locale.US)
+            return TTS_TRANSIENT_HTTP_REGEX.containsMatchIn(lower) ||
+                lower.contains("high demand") ||
+                lower.contains("overloaded") ||
+                lower.contains("try again later") ||
+                lower.contains("temporarily unavailable") ||
+                lower.contains("unavailable") ||
+                lower.contains("resource exhausted") ||
+                lower.contains("resource_exhausted") ||
+                lower.contains("rate limit") ||
+                lower.contains("too many requests") ||
+                lower.contains("deadline exceeded") ||
+                lower.contains("timed out") ||
+                lower.contains("timeout") ||
+                lower.contains("connection reset") ||
+                lower.contains("broken pipe")
+        }
+
+        fun isTtsModelUnavailableOrBusyError(code: Int = -1, message: String): Boolean {
+            if (isNonTransientTtsClientOrAuthError(code, message)) return false
+            if (code == 404 || code == 410 || isTransientTtsBusyError(code, message)) return true
+            val lower = message.lowercase(Locale.US)
+            return lower.contains("no longer available") ||
+                lower.contains("not found") ||
+                lower.contains("deprecated") ||
+                lower.contains("not supported for generatecontent") ||
+                lower.contains("unknown model")
+        }
+
         /**
          * Computes the target playback speed factor (`0.65x..1.60x`) and matched output duration
          * for a recap part given its source clip duration and measured natural Burmese voice length.
