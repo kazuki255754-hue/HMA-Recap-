@@ -568,6 +568,7 @@ fun HmaRecapApp(
 
                             AppTab.ABOUT -> {
                                 AboutScreen(
+                                    labels = labels,
                                     geminiApiKeyInput = state.geminiApiKeyInput,
                                     savedGeminiApiKey = state.savedGeminiApiKey,
                                     onUpdateGeminiKeyInput = { studioViewModel.updateGeminiApiKeyInput(it) },

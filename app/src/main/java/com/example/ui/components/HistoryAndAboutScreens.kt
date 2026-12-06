@@ -1,5 +1,11 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -7,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,7 +27,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Verified
@@ -68,6 +78,7 @@ import com.example.ui.theme.StudioBorder
 import com.example.ui.theme.StudioCyan
 import com.example.ui.theme.StudioCyanLight
 import com.example.ui.theme.StudioEmerald
+import com.example.ui.theme.StudioGold
 import com.example.ui.theme.StudioRose
 import com.example.ui.theme.StudioTextMuted
 import com.example.ui.theme.StudioTextSecondary
@@ -210,6 +221,7 @@ fun HistoryScreen(
 
 @Composable
 fun AboutScreen(
+    labels: LocalizedLabels,
     geminiApiKeyInput: String,
     savedGeminiApiKey: String,
     onUpdateGeminiKeyInput: (String) -> Unit,
@@ -218,6 +230,7 @@ fun AboutScreen(
     onOpenUrl: (String) -> Unit
 ) {
     var showKeyPlaintext by remember { mutableStateOf(false) }
+    var showInstallGuide by remember { mutableStateOf(false) }
     val hasSavedKey = savedGeminiApiKey.isNotBlank()
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -426,6 +439,122 @@ fun AboutScreen(
                             .testTag("clear_gemini_key_button")
                     ) {
                         Text("Clear", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+        }
+
+        // Collapsible Phone APK Install Troubleshooting Guide Card
+        StudioCard(
+            borderColor = StudioGold.copy(alpha = 0.32f),
+            contentPadding = PaddingValues(12.dp)
+        ) {
+            Surface(
+                onClick = { showInstallGuide = !showInstallGuide },
+                color = Color.Transparent,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .testTag("apk_install_guide_toggle")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.InstallMobile,
+                            contentDescription = null,
+                            tint = StudioGold,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column {
+                            Text(
+                                text = labels.aboutApkInstallGuideTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = Color.White
+                            )
+                            Text(
+                                text = labels.aboutApkInstallGuideSubtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = StudioTextSecondary
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = if (showInstallGuide) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                        contentDescription = if (showInstallGuide) "Collapse APK guide" else "Expand APK guide",
+                        tint = StudioCyanLight,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = showInstallGuide,
+                enter = fadeIn(spring()) + expandVertically(spring()),
+                exit = fadeOut(spring()) + shrinkVertically(spring())
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        color = StudioGold.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, StudioGold.copy(alpha = 0.40f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = labels.aboutApkInstallGuideSummary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFFEF3C7),
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+
+                    labels.aboutApkInstallSteps.forEachIndexed { idx, (stepTitle, stepBody) ->
+                        Surface(
+                            color = StudioBgDeep,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, StudioBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                SectionNumberBadge(
+                                    number = "${idx + 1}",
+                                    tint = StudioCyanLight
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = stepTitle,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = Color.White
+                                    )
+                                    Text(
+                                        text = stepBody,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = StudioTextSecondary
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

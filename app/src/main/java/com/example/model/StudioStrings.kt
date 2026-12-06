@@ -39,7 +39,11 @@ data class LocalizedLabels(
     val btnBack: String,
     val historyHeading: String,
     val historyDesc: String,
-    val langToggleLabel: String
+    val langToggleLabel: String,
+    val aboutApkInstallGuideTitle: String,
+    val aboutApkInstallGuideSubtitle: String,
+    val aboutApkInstallGuideSummary: String,
+    val aboutApkInstallSteps: List<Pair<String, String>>
 )
 
 object StudioStrings {
@@ -82,7 +86,16 @@ object StudioStrings {
         btnBack = "Back",
         historyHeading = "Export History",
         historyDesc = "Saved HMA Movie Recap projects, presets, and .SRT subtitles",
-        langToggleLabel = "မြန်မာ"
+        langToggleLabel = "မြန်မာ",
+        aboutApkInstallGuideTitle = "Phone APK Install Guide",
+        aboutApkInstallGuideSubtitle = "Why Samsung / Android asks for a password on Install",
+        aboutApkInstallGuideSummary = "This app has NO APK password. Any password prompt comes from your phone's own Screen Lock PIN or Samsung security.",
+        aboutApkInstallSteps = listOf(
+            "Enter Phone Screen Lock PIN" to "When tapping Install prompts for a password, enter your own phone's Screen Lock PIN, Pattern, or Password.",
+            "Turn Off Samsung Auto Blocker" to "Samsung phones: Settings > Security and privacy > Auto Blocker -> switch OFF temporarily before installing.",
+            "Allow Install Unknown Apps" to "Settings > Apps > Special access > Install unknown apps -> Allow My Files, Chrome, or Telegram.",
+            "Play Protect & Old Version" to "If Play Protect pauses, tap 'More details' > 'Install anyway'. If updating fails, uninstall the older build first."
+        )
     )
 
     private val my = LocalizedLabels(
@@ -124,7 +137,16 @@ object StudioStrings {
         btnBack = "နောက်သို့",
         historyHeading = "ထုတ်ယူထားသော မှတ်တမ်းများ",
         historyDesc = "သိမ်းဆည်းထားသော HMA Movie Recap ပရောဂျက်များနှင့် .SRT စာတန်းဖိုင်များ",
-        langToggleLabel = "English"
+        langToggleLabel = "English",
+        aboutApkInstallGuideTitle = "ဖုန်းပေါ် APK တင်နည်း လမ်းညွှန်",
+        aboutApkInstallGuideSubtitle = "Install နှိပ်စဉ် စကားဝှက်တောင်းပါက ဖြေရှင်းနည်း",
+        aboutApkInstallGuideSummary = "ယခု App တွင် စကားဝှက် (App Password) မရှိပါ။ တောင်းသော စကားဝှက်သည် မိမိဖုန်း Screen Lock PIN / Password သာ ဖြစ်ပါသည်။",
+        aboutApkInstallSteps = listOf(
+            "ဖုန်း Screen Lock PIN ထည့်ပါ" to "Install နှိပ်စဉ် စကားဝှက်တောင်းပါက မိမိဖုန်းဖွင့်သည့် Screen PIN / Password (သို့) Fingerprint ကို ထည့်ပေးပါ။",
+            "Samsung Auto Blocker ပိတ်ပါ" to "Samsung ဖုန်းများတွင် Settings > Security and privacy > Auto Blocker ကို ယာယီပိတ် (OFF) ပြီးမှ APK ပြန်တင်ပါ။",
+            "Install Unknown Apps ခွင့်ပြုပါ" to "Settings > Apps > Special access > Install unknown apps တွင် My Files, Chrome (သို့) Telegram ကို Allow ဖွင့်ပေးပါ။",
+            "Play Protect နှင့် Version ဟောင်း" to "Play Protect ပေါ်ပါက 'More details' > 'Install anyway' နှိပ်ပါ။ Update မရပါက App အဟောင်းကို အရင် Uninstall လုပ်ပြီး ပြန်တင်ပါ။"
+        )
     )
 
     fun forLanguage(lang: AppLanguage): LocalizedLabels = if (lang == AppLanguage.MY) my else en

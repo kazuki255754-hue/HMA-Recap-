@@ -641,4 +641,16 @@ class ExampleUnitTest {
     assertFalse(VoiceoverManager.isTransientTtsBusyError(401, "API key not valid"))
     assertFalse(VoiceoverManager.isTtsModelUnavailableOrBusyError(403, "App Check error"))
   }
+
+  @Test
+  fun aboutApkInstallGuideLabelsProvideBilingualSteps() {
+    val en = StudioStrings.forLanguage(AppLanguage.EN)
+    val my = StudioStrings.forLanguage(AppLanguage.MY)
+    assertTrue(en.aboutApkInstallGuideSummary.contains("NO APK password"))
+    assertTrue(my.aboutApkInstallGuideSummary.contains("စကားဝှက်"))
+    assertEquals(4, en.aboutApkInstallSteps.size)
+    assertEquals(4, my.aboutApkInstallSteps.size)
+    assertTrue(en.aboutApkInstallSteps.all { it.first.isNotBlank() && it.second.isNotBlank() })
+    assertTrue(my.aboutApkInstallSteps.all { it.first.isNotBlank() && it.second.isNotBlank() })
+  }
 }
